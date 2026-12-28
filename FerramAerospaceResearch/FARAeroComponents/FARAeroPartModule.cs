@@ -957,6 +957,12 @@ namespace FerramAerospaceResearch.FARAeroComponents
             partLocalTorque += localTorque;
         }
 
+        internal void AddPrecomputedLocalForceAndTorque(Vector3 localForce, Vector3 localTorque)
+        {
+            partLocalForce += localForce;
+            partLocalTorque += localTorque;
+        }
+
         public void UpdateVelocityAndAngVelocity(Vector3 frameVel)
         {
             if (partTransform is null)

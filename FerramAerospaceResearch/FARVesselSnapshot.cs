@@ -70,6 +70,7 @@ namespace FerramAerospaceResearch
         internal FARAeroSection[] Sections;
         internal FARAeroPartModule[] Modules;
         internal FARAeroPartModule.SnapshotState[] ModuleStates;
+        internal VesselAeroBatch AeroBatch;
 
         // Every wing on the vessel, captured; the ones whose forces are summed (the vessel's legacy wing models) are
         // SimulatedWings. The others are there as neighbours a wing reads.

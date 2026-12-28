@@ -94,6 +94,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
         private List<FARAeroPartModule> _unusedAeroModules;
         private List<FARAeroSection> _currentAeroSections;
         private List<FARWingAerodynamicModel> _legacyWingModels;
+        private readonly VesselAeroBatch _flightBatch = new VesselAeroBatch();
 
         private int _updateRateLimiter = 20;
         private bool _updateQueued = true;
@@ -258,6 +259,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 }
 
                 _vesselIntakeRamDrag.UpdateAeroData(_currentAeroModules);
+                _flightBatch.BakeForFlight(_currentAeroSections);
                 BumpSnapshotVersion();
             }
 
@@ -330,11 +332,21 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     _currentAeroModules.RemoveAt(i);
             }
 
-            foreach (FARAeroSection aeroSection in _currentAeroSections)
-                aeroSection.FlightCalculateAeroForces((float)MachNumber,
-                                                      (float)(ReynoldsNumber / Length),
-                                                      pseudoKnudsenNumber,
-                                                      skinFrictionDragCoefficient);
+            if (_flightBatch.SectionCount > 0)
+            {
+                _flightBatch.EvaluateFlight((float)MachNumber,
+                                            (float)(ReynoldsNumber / Length),
+                                            pseudoKnudsenNumber,
+                                            skinFrictionDragCoefficient);
+            }
+            else
+            {
+                foreach (FARAeroSection aeroSection in _currentAeroSections)
+                    aeroSection.FlightCalculateAeroForces((float)MachNumber,
+                                                          (float)(ReynoldsNumber / Length),
+                                                          pseudoKnudsenNumber,
+                                                          skinFrictionDragCoefficient);
+            }
 
             if (_vesselIntakeRamDrag.HasIntakes)
                 _vesselIntakeRamDrag.ApplyIntakeRamDrag((float)MachNumber, vessel.srf_velocity.normalized);
@@ -511,14 +523,24 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 {
                     call.ExternalTemperature =
                         FARBaseAerodynamics.StockExternalTemperature(vessel.mainBody, properties.Temperature, velocityMag, machNumber);
-                    foreach (FARAeroSection curSection in _currentAeroSections)
-                        curSection?.PredictionCalculateAeroForces((float)properties.Density,
-                                                                  machNumber,
-                                                                  reynoldsPerLength,
-                                                                  pseudoKnudsenNumber,
-                                                                  skinFriction,
-                                                                  velocityWorldVector,
-                                                                  center);
+                    if (_flightBatch.SectionCount == 0 ||
+                        !_flightBatch.TryEvaluateLivePrediction((float)properties.Density,
+                                                                machNumber,
+                                                                reynoldsPerLength,
+                                                                pseudoKnudsenNumber,
+                                                                skinFriction,
+                                                                velocityWorldVector,
+                                                                center))
+                    {
+                        foreach (FARAeroSection curSection in _currentAeroSections)
+                            curSection?.PredictionCalculateAeroForces((float)properties.Density,
+                                                                      machNumber,
+                                                                      reynoldsPerLength,
+                                                                      pseudoKnudsenNumber,
+                                                                      skinFriction,
+                                                                      velocityWorldVector,
+                                                                      center);
+                    }
 
                     SimulateWings(_legacyWingModels, true, velocityWorldVector, machNumber, properties.Density, center);
 
@@ -960,6 +982,10 @@ namespace FerramAerospaceResearch.FARAeroComponents
             snapshot.Sections = sections.ToArray();
             snapshot.Modules = moduleList.ToArray();
             snapshot.ModuleStates = moduleStates.ToArray();
+            snapshot.AeroBatch = VesselAeroBatch.BakeForSnapshot(snapshot.Sections,
+                                                                 snapshot.Modules,
+                                                                 snapshot.ModuleStates,
+                                                                 forceModifiers);
 
             // Every wing on the vessel (a wing reads its neighbours' state), and the ones whose forces are summed.
             var wings = new List<FARWingAerodynamicModel>();
@@ -1105,8 +1131,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     float skinFriction = (float)FARAeroUtil.SkinFrictionDrag(reynoldsNumber, machNumber);
                     float pseudoKnudsenNumber = machNumber / (reynoldsNumber + machNumber);
 
-                    for (int i = 0; i < snapshot.Modules.Length; i++)
-                        snapshot.Modules[i].InstallSnapshotState(in snapshot.ModuleStates[i], call.Stamp);
+                    bool useBodyBatch = snapshot.AeroBatch != null &&
+                                        !snapshot.AeroBatch.HasForceModifiers &&
+                                        FARAeroUtil.DragPseudoReynoldsBurstSegments != null;
+                    if (!useBodyBatch)
+                    {
+                        for (int i = 0; i < snapshot.Modules.Length; i++)
+                            snapshot.Modules[i].InstallSnapshotState(in snapshot.ModuleStates[i], call.Stamp);
+                    }
                     for (int i = 0; i < snapshot.Wings.Length; i++)
                     {
                         snapshot.Wings[i].BeginPredictionState();
@@ -1122,14 +1154,29 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                                               velocityWorldVector,
                                                               properties.Density);
 
-                    foreach (FARAeroSection section in snapshot.Sections)
-                        section.PredictionCalculateAeroForces((float)properties.Density,
-                                                              machNumber,
-                                                              reynoldsPerLength,
-                                                              pseudoKnudsenNumber,
-                                                              skinFriction,
-                                                              velocityWorldVector,
-                                                              center);
+                    if (!useBodyBatch ||
+                        !snapshot.AeroBatch.TryEvaluateFrozenPrediction((float)properties.Density,
+                                                                        machNumber,
+                                                                        reynoldsPerLength,
+                                                                        pseudoKnudsenNumber,
+                                                                        skinFriction,
+                                                                        velocityWorldVector,
+                                                                        center))
+                    {
+                        if (useBodyBatch)
+                        {
+                            for (int i = 0; i < snapshot.Modules.Length; i++)
+                                snapshot.Modules[i].InstallSnapshotState(in snapshot.ModuleStates[i], call.Stamp);
+                        }
+                        foreach (FARAeroSection section in snapshot.Sections)
+                            section.PredictionCalculateAeroForces((float)properties.Density,
+                                                                  machNumber,
+                                                                  reynoldsPerLength,
+                                                                  pseudoKnudsenNumber,
+                                                                  skinFriction,
+                                                                  velocityWorldVector,
+                                                                  center);
+                    }
 
                     SimulateWings(snapshot.SimulatedWings, false, velocityWorldVector, machNumber, properties.Density, center);
 

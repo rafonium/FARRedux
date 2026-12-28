@@ -46,6 +46,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using ferram4;
+using FerramAerospaceResearch.Aero;
 using FerramAerospaceResearch.Settings;
 using KSPCommunityFixes;
 using UnityEngine;
@@ -65,8 +66,6 @@ namespace FerramAerospaceResearch
 
         //Multiplier to skin friction due to surface roughness; approximately an 8% increase in drag
         private const double ROUGHNESS_SKIN_FRICTION_MULTIPLIER = 1.08;
-        private static FloatCurve prandtlMeyerMach;
-        private static FloatCurve prandtlMeyerAngle;
         public static double maxPrandtlMeyerTurnAngle;
 
         // The curves the aero solve evaluates, as exact copies any thread can evaluate (see ExactCurve). Every
@@ -197,11 +196,11 @@ namespace FerramAerospaceResearch
         {
             lock (curveLock)
             {
-                if (prandtlMeyerMachExact != null && prandtlMeyerAngleExact != null && prandtlMeyerMach != null)
+                if (prandtlMeyerMachExact != null && prandtlMeyerAngleExact != null)
                     return;
                 FARLogAnyThread.Info("Prandtl-Meyer Expansion Curves Initialized");
-                var machCurve = new FloatCurve();
-                var angleCurve = new FloatCurve();
+                var machKeys = new List<Keyframe>(56);
+                var angleKeys = new List<Keyframe>(56);
                 double M = 1;
                 double gamma = CurrentAdiabaticIndex;
 
@@ -223,11 +222,11 @@ namespace FerramAerospaceResearch
                     nu_mach = mach / nu_mach;
                     nu_mach *= FARMathUtil.rad2deg;
 
-                    machCurve.Add((float)M, (float)nu, (float)nu_mach, (float)nu_mach);
+                    machKeys.Add(new Keyframe((float)M, (float)nu, (float)nu_mach, (float)nu_mach));
 
                     nu_mach = 1 / nu_mach;
 
-                    angleCurve.Add((float)nu, (float)M, (float)nu_mach, (float)nu_mach);
+                    angleKeys.Add(new Keyframe((float)nu, (float)M, (float)nu_mach, (float)nu_mach));
 
                     M += M switch
                     {
@@ -241,10 +240,8 @@ namespace FerramAerospaceResearch
                 maxPrandtlMeyerTurnAngle = gamma_ - 1;
                 maxPrandtlMeyerTurnAngle *= 90;
 
-                prandtlMeyerMach = machCurve;
-                prandtlMeyerAngle = angleCurve;
-                prandtlMeyerMachExact = new ExactCurve(machCurve);
-                prandtlMeyerAngleExact = new ExactCurve(angleCurve);
+                prandtlMeyerMachExact = new ExactCurve(machKeys.ToArray());
+                prandtlMeyerAngleExact = new ExactCurve(angleKeys.ToArray());
             }
         }
 
@@ -263,6 +260,34 @@ namespace FerramAerospaceResearch
             return c.Evaluate(nu);
         }
 
+        /// <summary>
+        /// Pre-packed Burst curve segments for Prandtl-Meyer Mach and angle curves (lock-free after initialization).
+        /// </summary>
+        internal static BurstCurveSegment[] GetPrandtlMeyerBurstSegments(
+            out BurstCurveSegment[] angleSegments,
+            out double maxTurnAngle)
+        {
+            ExactCurve machCurve = prandtlMeyerMachExact;
+            ExactCurve angleCurve = prandtlMeyerAngleExact;
+            if (machCurve == null || angleCurve == null)
+            {
+                lock (curveLock)
+                {
+                    BuildPrandtlMeyerCurves();
+                    machCurve = prandtlMeyerMachExact;
+                    angleCurve = prandtlMeyerAngleExact;
+                    maxTurnAngle = maxPrandtlMeyerTurnAngle;
+                }
+            }
+            else
+            {
+                maxTurnAngle = maxPrandtlMeyerTurnAngle;
+            }
+
+            angleSegments = angleCurve.BurstSegments;
+            return machCurve.BurstSegments;
+        }
+
         /// <summary>PhysicsGlobals.DragCurvePseudoReynolds as an exact copy any thread can evaluate.</summary>
         public static ExactCurve DragPseudoReynolds
         {
@@ -273,6 +298,19 @@ namespace FerramAerospaceResearch
                     return c;
                 lock (curveLock)
                     return dragPseudoReynoldsExact ??= new ExactCurve(PhysicsGlobals.DragCurvePseudoReynolds);
+            }
+        }
+
+        /// <summary>
+        /// Pre-packed Burst segments for <see cref="DragPseudoReynolds"/>, or null if the stock curve uses
+        /// a non-clamp wrap mode requiring managed evaluation.
+        /// </summary>
+        internal static BurstCurveSegment[] DragPseudoReynoldsBurstSegments
+        {
+            get
+            {
+                ExactCurve c = DragPseudoReynolds;
+                return c.IsExact ? c.BurstSegments : null;
             }
         }
 
@@ -808,8 +846,6 @@ namespace FerramAerospaceResearch
             // Unity object).
             lock (curveLock)
             {
-                prandtlMeyerMach = null;
-                prandtlMeyerAngle = null;
                 prandtlMeyerMachExact = null;
                 prandtlMeyerAngleExact = null;
                 BuildPrandtlMeyerCurves();

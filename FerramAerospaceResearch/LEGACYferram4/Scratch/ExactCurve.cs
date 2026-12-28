@@ -12,6 +12,7 @@ Thread-safe exact evaluation of a KSP FloatCurve / Unity AnimationCurve.
  */
 
 using System;
+using FerramAerospaceResearch.Aero;
 using UnityEngine;
 
 // ReSharper disable once CheckNamespace
@@ -48,6 +49,9 @@ namespace ferram4
         // The source keys, to tell whether a curve still has them (Matches).
         private readonly Keyframe[] sourceKeys;
 
+        // Pre-packed blittable Hermite segments for lock-free Burst evaluation.
+        internal readonly BurstCurveSegment[] BurstSegments;
+
         /// <summary>False when the curve uses weighted tangents or a Loop/PingPong wrap mode.</summary>
         public bool IsExact { get; }
 
@@ -55,9 +59,12 @@ namespace ferram4
         {
         }
 
-        public ExactCurve(AnimationCurve curve)
+        public ExactCurve(AnimationCurve curve) : this(curve.keys, curve.preWrapMode, curve.postWrapMode)
         {
-            Keyframe[] keys = curve.keys;
+        }
+
+        internal ExactCurve(Keyframe[] keys, WrapMode preWrapMode = WrapMode.ClampForever, WrapMode postWrapMode = WrapMode.ClampForever)
+        {
             sourceKeys = keys;
             int n = keys.Length;
             times = new float[n];
@@ -75,8 +82,8 @@ namespace ferram4
                     exact = false;
             }
 
-            preWrap = curve.preWrapMode;
-            postWrap = curve.postWrapMode;
+            preWrap = preWrapMode;
+            postWrap = postWrapMode;
             if (!IsClamp(preWrap) || !IsClamp(postWrap))
                 exact = false;
             IsExact = exact;
@@ -101,6 +108,19 @@ namespace ferram4
                 c0[i] = (float)((float)((float)((float)((float)(d1 + d2) - dy) - dy) * length) / dx);
                 c1[i] = (float)((float)((float)((float)((float)((float)(dy + dy) + dy) - d1) - d1) - d2) * length);
                 c2[i] = m1;
+            }
+
+            BurstSegments = new BurstCurveSegment[n];
+            for (int i = 0; i < n; i++)
+            {
+                BurstSegments[i] = new BurstCurveSegment
+                {
+                    Time = times[i],
+                    Value = values[i],
+                    C0 = i < segments ? c0[i] : 0f,
+                    C1 = i < segments ? c1[i] : 0f,
+                    C2 = i < segments ? c2[i] : 0f
+                };
             }
         }
 

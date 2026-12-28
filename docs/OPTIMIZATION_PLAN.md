@@ -119,7 +119,26 @@ Eliminates the 4.4M-object Boehm GC tax and multi-thread lock contention during 
 
 ---
 
-### Phase 3 — `KSPBurst` Batch Kernel for Per-Tick Body Aero & Predictions
+### Phase 3 — `KSPBurst` Batch Kernel for Per-Tick Body Aero & Predictions (**COMPLETED**)
+
+Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified, **483/483** offline unit tests including bit-exact `BurstCurveSegment` vs `ExactCurve`, `PlanarCarryover` (`1e-12`), `SupersonicPressureDiff` across 560+ Mach/AoA/sweep/flag regimes (`1e-10`), `EvaluateFlightBatch` across subsonic/transonic/supersonic/hypersonic/slender/Newtonian/faceNormal/baseDrag modes (`1e-4`), and `EvaluatePredictionBatch` vs `SimulatedForceContext` (`1e-4`) passing):
+
+- **New Burst Kernels (`FerramAerospaceResearch.Base/Aero/`, compiled natively by `000_KSPBurst` LLVM-12 in KSP with identical managed fallback offline):**
+  - `AeroBatchTypes.cs`: blittable structs (`BurstCurveSegment`, `AeroSectionHeader`, `AeroPartSectionEntry`, `AeroPartKinematics`, `AeroPartForceAccum`, `AeroPredictionPartState`, `AeroPredictionResult`) with zero GC references.
+  - `AeroSectionBurstKernels.cs`: `[BurstCompile]` Cdecl function pointers `EvaluateFlightBatch` & `EvaluatePredictionBatch` evaluating all `(section, part)` body aero entries across the entire vessel in one cache-coherent native pass (`CdMaxFlatPlateFromMach` eliminates wasted `sqrt`, prediction reuses computed `velMag`/`velLocalNorm`, respects live `FARDebugValues` flags via per-tick `AeroSectionHeader`).
+  - `WingBurstKernels.cs`: `[BurstCompile]` Cdecl function pointers `PlanarCarryover` (24-iter transcendental integral) and `SupersonicPressureDiff` (full diamond airfoil shock-expansion + `CalculateSinWeakObliqueShockAngle` + `ObliqueShockDownstreamMach` + Prandtl-Meyer `BurstCurveSegment` lookups + `DetachedLeadingEdgeShare` + `RayleighPitotTubeStagPressure` in one native call).
+- **FAR Flight, Prediction, Snapshot, Sweep & Wing Integration:**
+  - `ExactCurve.cs` + `FARAeroUtil.cs` + `FARAeroSection.cs`: pre-packed `BurstCurveSegment[]` built atomically with every `ExactCurve`; `BuildPrandtlMeyerCurves` constructs `ExactCurve` directly from `Keyframe[]` (zero Unity native `FloatCurve` interop, 100% thread-safe).
+  - `VesselAeroBatch.cs` + `FARVesselAero.cs` + `FARVesselSnapshot.cs` + `FARAeroPartModule.cs`: baked once on voxel swap (`CalculationCompleted`) and snapshot capture (`CaptureSnapshot`); per-tick flight uploads kinematics once and executes one `EvaluateFlightBatch` call (modded parts with `AeroForceModifier != null` safely routed to managed fallback); `SimulateSnapshot` & `SimulateAeroPropertiesAt` run lock-free across all `SimThreadContext` slots via per-slot header scratch (skipping `InstallSnapshotState` for body modules on the fast path).
+  - `InstantConditionSim.cs`: pooled per-slot `FARCenterQuery` (zero per-point allocation) + `VesselAeroBatch.BakeForSweep` for parallel editor heatmap sweeps.
+  - `FARWingAerodynamicModel.cs`: wired `GetSupersonicPressureDifference` & `PlanarCarryover` directly to `WingBurstKernels` while keeping managed references (`*Managed`) for regression testing.
+- **Measured Offline Deltas (Managed Fallback on .NET 4.8 x64, prior to KSPBurst LLVM-12 AVX2 speedup in KSP):**
+  - `Wing_PlanarCarryover_10k`: **7.28 ms (Phase 0) → 4.35 ms (-40.2%)**, 0.8 KB floor, 0 GC.
+  - `AeroBatch_Flight_400Entries_x100` (40 sections, 200 parts, 400 entries, all aero flags on): **252.3 µs/tick (0.25 ms/tick)**, **0.0 KB/op**, **GC=(0/0/0)** (projects to ~0.03–0.06 ms/tick under KSPBurst AVX2).
+  - `AeroBatch_Predict_400Entries_x100` (full rotated/translated world prediction + `DragPseudoReynolds`): **500.5 µs/prediction**, 0.8 KB floor, **GC=(0/0/0)** (projects to ~0.06–0.12 ms/prediction under KSPBurst AVX2).
+  - `Wing_SupersonicPressureDiff_50k_Kernel`: **47.97 ms / 50k** (~0.96 µs/call managed fallback), **0 GC** (consolidates ~35 transcendentals + 6–8 curve evals into a single Burst native call in KSP).
+
+*(Original Phase 3 specification preserved below:)*
 
 1. **Flattened Vessel Aero Buffer (`FerramAerospaceResearch.Base` + `FARVesselAero.cs`):**
    - On voxel swap (`GetNewAeroData`), bake all `FARAeroSection` + `PartData` structs and `FARFloatCurve` keyframes into contiguous persistent `NativeArray` buffers per vessel.

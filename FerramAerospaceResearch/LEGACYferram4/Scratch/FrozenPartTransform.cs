@@ -35,6 +35,10 @@ namespace ferram4
 
         public readonly Vector3 Position;
 
+        internal Quaternion Rotation => rotation;
+        internal Matrix4x4 LocalToWorld => localToWorld;
+        internal Matrix4x4 WorldToLocal => worldToLocal;
+
         public FrozenPartTransform(Transform t)
         {
             rotation = t.rotation;

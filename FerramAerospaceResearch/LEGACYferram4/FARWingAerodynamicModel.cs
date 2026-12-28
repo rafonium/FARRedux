@@ -46,6 +46,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using FerramAerospaceResearch;
+using FerramAerospaceResearch.Aero;
 using FerramAerospaceResearch.FARAeroComponents;
 using FerramAerospaceResearch.Settings;
 using KSP.Localization;
@@ -2446,7 +2447,31 @@ namespace ferram4
             return gamma * M * M * 2 * Math.Abs(AoA) / beta;
         }
 
-        private static double GetSupersonicPressureDifference(double M, double AoA, double tanSweepLE, double gamma)
+        private static unsafe double GetSupersonicPressureDifference(double M, double AoA, double tanSweepLE, double gamma)
+        {
+            BurstCurveSegment[] pmMach = FARAeroUtil.GetPrandtlMeyerBurstSegments(
+                out BurstCurveSegment[] pmAngle,
+                out double maxTurnAngle);
+            fixed (BurstCurveSegment* machPtr = pmMach)
+            fixed (BurstCurveSegment* anglePtr = pmAngle)
+            {
+                return WingBurstKernels.SupersonicPressureDiff(
+                    M,
+                    AoA,
+                    tanSweepLE,
+                    gamma,
+                    FARDebugValues.modelFixes,
+                    FARDebugValues.newtonianDetachedWing,
+                    maxTurnAngle,
+                    machPtr,
+                    pmMach.Length,
+                    anglePtr,
+                    pmAngle.Length);
+            }
+        }
+
+        // Managed reference retained for bit-equivalence verification against WingBurstKernels.SupersonicPressureDiff
+        internal static double GetSupersonicPressureDifferenceManaged(double M, double AoA, double tanSweepLE, double gamma)
         {
             double maxSinBeta = FARAeroUtil.CalculateSinMaxShockAngle(M, gamma);
             double minSinBeta = 1 / M;
@@ -2887,6 +2912,12 @@ namespace ferram4
         ///     behind it, or the body's end (q = afterbody / c_r) when that is sooner. The chordwise integral in closed form
         /// </summary>
         private static double PlanarCarryover(double p, double q)
+        {
+            return WingBurstKernels.PlanarCarryover(p, q);
+        }
+
+        // Managed reference retained for equivalence verification against WingBurstKernels.PlanarCarryover
+        internal static double PlanarCarryoverManaged(double p, double q)
         {
             if (!(p > 0))
                 return 0;

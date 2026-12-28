@@ -44,8 +44,10 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using ferram4;
+using FerramAerospaceResearch.Aero;
 using FerramAerospaceResearch.FARPartGeometry;
 using Unity.Mathematics;
 using UnityEngine;
@@ -109,6 +111,123 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private List<PartData> partData;
         private Dictionary<FARAeroPartModule, int> handledAeroModulesIndexDict;
+
+        internal List<PartData> PartDataList => partData;
+
+        internal static BurstCurveSegment[] CrossFlowMachBurstSegments
+        {
+            get
+            {
+                ExactCurve c = crossFlowDragMachExact;
+                if (c == null)
+                {
+                    GenerateCrossFlowDragCurve();
+                    c = crossFlowDragMachExact;
+                }
+
+                return c.BurstSegments;
+            }
+        }
+
+        internal static BurstCurveSegment[] CrossFlowReynoldsBurstSegments
+        {
+            get
+            {
+                ExactCurve c = crossFlowDragReynoldsExact;
+                if (c == null)
+                {
+                    GenerateCrossFlowDragCurve();
+                    c = crossFlowDragReynoldsExact;
+                }
+
+                return c.BurstSegments;
+            }
+        }
+
+        /// <summary>
+        /// Evaluates section-invariant curves, base drag/plumes, moments, and live debug flags once per tick/condition
+        /// for <see cref="AeroSectionBurstKernels"/>.
+        /// </summary>
+        internal void FillBatchHeader(float machNumber, float skinFrictionDrag, out AeroSectionHeader header)
+        {
+            double skinFrictionForce = skinFrictionDrag * xForceSkinFriction.Evaluate(machNumber);
+            double xForceAoA0 = xForcePressureAoA0.Evaluate(machNumber);
+            double xForceAoA180 = xForcePressureAoA180.Evaluate(machNumber);
+
+            bool slenderOn = hasSlenderBody && FARDebugValues.slenderBodyLift;
+            bool supBodyOn = slenderOn && FARDebugValues.supersonicBodyLift && hasSupersonicBody && machNumber > 1;
+            double supBodyDelta = supBodyOn ? SupersonicBodyLoadAt(machNumber) - slenderBodyNormalForce : 0;
+
+            bool newtonOn = hasNewton && FARDebugValues.newtonianBodyCrossflow;
+            bool faceNormalOn = FARDebugValues.crossflowFaceNormal;
+            bool crossflowFiniteLengthOn = FARDebugValues.crossflowFiniteLength && crossflowEta < 1f;
+
+            double baseDragTotal = 0;
+            bool hasSubBase = subsonicBaseDrag != 0 && FARDebugValues.subsonicBaseDrag && machNumber < 1;
+            bool hasSupBase = baseArea > 0 && FARDebugValues.supersonicBases && machNumber > baseDragCriticalMach;
+            if (hasSubBase || hasSupBase)
+            {
+                double fade = ((machNumber - baseDragCriticalMach) / Math.Max(1 - baseDragCriticalMach, 1e-3)).Clamp(0, 1);
+                double smoothFade = fade * fade * (3 - 2 * fade);
+                if (hasSubBase)
+                    baseDragTotal += PowerOffBaseDrag() * (1 - smoothFade);
+                if (hasSupBase)
+                    baseDragTotal += SupersonicBaseDrag(machNumber, smoothFade);
+            }
+
+            float momentFactorFwd, momentFactorBack;
+            if (machNumber > 6)
+            {
+                momentFactorFwd = hypersonicMomentForward;
+                momentFactorBack = hypersonicMomentBackward;
+            }
+            else if (machNumber < 0.6)
+            {
+                momentFactorFwd = 0.6f * hypersonicMomentBackward;
+                momentFactorBack = 0.6f * hypersonicMomentForward;
+            }
+            else
+            {
+                float tmp = -0.185185185f * machNumber + 1.11111111111f;
+                momentFactorFwd = tmp * hypersonicMomentBackward * 0.6f + (1 - tmp) * hypersonicMomentForward;
+                momentFactorBack = tmp * hypersonicMomentForward * 0.6f + (1 - tmp) * hypersonicMomentBackward;
+            }
+
+            float rollDampingMoment = (float)(skinFrictionForce * 0.5 * diameter) * (0.75f + flatnessRatio * 0.25f);
+
+            byte flags = 0;
+            if (slenderOn) flags |= AeroSectionFlags.SlenderOn;
+            if (supBodyOn) flags |= AeroSectionFlags.SupBodyOn;
+            if (newtonOn) flags |= AeroSectionFlags.NewtonOn;
+            if (faceNormalOn) flags |= AeroSectionFlags.FaceNormalOn;
+            if (crossflowFiniteLengthOn) flags |= AeroSectionFlags.CrossflowFiniteLengthOn;
+
+            header = new AeroSectionHeader
+            {
+                SkinFrictionForce = skinFrictionForce,
+                XForceAoA0 = xForceAoA0,
+                XForceAoA180 = xForceAoA180,
+                BaseDragTotal = baseDragTotal,
+                SupBodyDelta = supBodyDelta,
+                PotentialFlowNormalForce = potentialFlowNormalForce,
+                SlenderBodyNormalForce = slenderBodyNormalForce,
+                ViscCrossflowDrag = viscCrossflowDrag,
+                FlatnessRatio = flatnessRatio,
+                InvFlatnessRatio = invFlatnessRatio,
+                Diameter = diameter,
+                CrossflowEta = crossflowEta,
+                NewtonXLo = newtonXLo,
+                NewtonXHi = newtonXHi,
+                NewtonYLo = newtonYLo,
+                NewtonYHi = newtonYHi,
+                NewtonBreadthX = newtonBreadthX,
+                NewtonBreadthY = newtonBreadthY,
+                MomentFactorFwd = momentFactorFwd,
+                MomentFactorBack = momentFactorBack,
+                RollDampingMoment = rollDampingMoment,
+                Flags = flags
+            };
+        }
 
         private FARAeroSection()
         {
@@ -718,7 +837,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
             float reynoldsPerUnitLength,
             float pseudoKnudsenNumber,
             float skinFrictionDrag,
-            IForceContext forceContext
+            IForceContext forceContext,
+            bool onlyModifiedParts = false
         )
         {
             int count = partData.Count;
@@ -779,6 +899,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 PartData data = partData[pi];
                 FARAeroPartModule aeroModule = data.aeroModule;
                 if (aeroModule is null)
+                    continue;
+                if (onlyModifiedParts && aeroModule.AeroForceModifier is null)
                     continue;
 
                 Vector3 xRefVector = data.xRefVectorPartSpace;
@@ -1117,6 +1239,21 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                 flightContext);
         }
 
+        internal void FlightCalculateModifiedEntriesOnly(
+            float machNumber,
+            float reynoldsPerUnitLength,
+            float pseudoKnudsenNumber,
+            float skinFrictionDrag
+        )
+        {
+            CalculateAeroForces(machNumber,
+                                reynoldsPerUnitLength,
+                                pseudoKnudsenNumber,
+                                skinFrictionDrag,
+                                flightContext,
+                                true);
+        }
+
         public static void GenerateCrossFlowDragCurve()
         {
             if (crossFlowDragReynoldsExact != null)
@@ -1129,6 +1266,20 @@ namespace FerramAerospaceResearch.FARAeroComponents
         }
 
         private static void BuildCrossFlowDragCurves()
+        {
+            try
+            {
+                BuildCrossFlowDragCurvesUnity();
+            }
+            catch (System.Security.SecurityException)
+            {
+                // Offline .NET test harness without Unity native AnimationCurve ECalls.
+                BuildCrossFlowDragCurvesManaged();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void BuildCrossFlowDragCurvesUnity()
         {
             crossFlowDragMachCurve = new FloatCurve();
             crossFlowDragMachCurve.Add(0, 1.2f, 0, 0);
@@ -1154,6 +1305,35 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
             crossFlowDragMachExact = new ExactCurve(crossFlowDragMachCurve);
             crossFlowDragReynoldsExact = new ExactCurve(crossFlowDragReynoldsCurve);
+        }
+
+        private static void BuildCrossFlowDragCurvesManaged()
+        {
+            crossFlowDragMachExact = new ExactCurve(new[]
+            {
+                new Keyframe(0f, 1.2f, 0f, 0f),
+                new Keyframe(0.3f, 1.2f, 0f, 0f),
+                new Keyframe(0.7f, 1.5f, 0f, 0f),
+                new Keyframe(0.85f, 1.41f, 0f, 0f),
+                new Keyframe(0.95f, 2.1f, 0f, 0f),
+                new Keyframe(1f, 2f, -2f, -2f),
+                new Keyframe(1.3f, 1.6f, -0.5f, -0.5f),
+                new Keyframe(2f, 1.4f, -0.1f, -0.1f),
+                new Keyframe(5f, 1.25f, -0.02f, -0.02f),
+                new Keyframe(10f, 1.2f, 0f, 0f)
+            });
+            const float autoSlope250k = (0.25f - 1.0083333333333333f) / (300000f - 180000f);
+            crossFlowDragReynoldsExact = new ExactCurve(new[]
+            {
+                new Keyframe(10000f, 1f, 0f, 0f),
+                new Keyframe(100000f, 1.0083333333333333333333333333333f, 0f, 0f),
+                new Keyframe(180000f, 1.0083333333333333333333333333333f, 0f, 0f),
+                new Keyframe(250000f, 0.66666666666666666666666666666667f, autoSlope250k, autoSlope250k),
+                new Keyframe(300000f, 0.25f, -5E-07f, -5E-07f),
+                new Keyframe(500000f, 0.20833333333333333333333333333333f, 0f, 0f),
+                new Keyframe(1000000f, 0.33333333333333333333333333333333f, 7E-8f, 7E-8f),
+                new Keyframe(10000000f, 0.58333333333333333333333333333333f, 0f, 0f)
+            });
         }
 
         private static float CalculateCrossFlowDrag(float crossFlowMach, float crossFlowReynolds)

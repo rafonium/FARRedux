@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Threading;
 using ferram4;
+using FerramAerospaceResearch.Aero;
 using FerramAerospaceResearch.FARAeroComponents;
 using FerramAerospaceResearch.FARPartGeometry;
 using FerramAerospaceResearch.Geometry.Voxel;
@@ -403,6 +404,184 @@ namespace FerramAerospaceResearch.UnitTests
                 }
                 sink += totalWrites + area + axisArea;
             });
+
+            // 13. Phase 3: AeroSectionBurstKernels Flight & Prediction Batch (40 sections, 200 parts, 400 entries x 100 ticks)
+            FARAeroSection.GenerateCrossFlowDragCurve();
+            const int benchSections = 40;
+            const int benchParts = 200;
+            const int benchEntries = 400;
+            var bHeaders = new AeroSectionHeader[benchSections];
+            for (int s = 0; s < benchSections; s++)
+            {
+                bHeaders[s] = new AeroSectionHeader
+                {
+                    SkinFrictionForce = 0.015,
+                    XForceAoA0 = -0.35,
+                    XForceAoA180 = 0.42,
+                    BaseDragTotal = s == benchSections - 1 ? -0.4 : 0.0,
+                    SupBodyDelta = 0.12,
+                    PotentialFlowNormalForce = 0.8f,
+                    SlenderBodyNormalForce = 0.5f,
+                    ViscCrossflowDrag = 1.4f,
+                    FlatnessRatio = 1.25f,
+                    InvFlatnessRatio = 0.8f,
+                    Diameter = 2.5f,
+                    CrossflowEta = 0.72f,
+                    NewtonXLo = 1.8f,
+                    NewtonXHi = 1.8f,
+                    NewtonYLo = 2.0f,
+                    NewtonYHi = 2.0f,
+                    NewtonBreadthX = 2.5f,
+                    NewtonBreadthY = 2.2f,
+                    MomentFactorFwd = 0.5f,
+                    MomentFactorBack = 0.4f,
+                    RollDampingMoment = 0.02f,
+                    Flags = AeroSectionFlags.SlenderOn | AeroSectionFlags.SupBodyOn |
+                            AeroSectionFlags.NewtonOn | AeroSectionFlags.FaceNormalOn |
+                            AeroSectionFlags.CrossflowFiniteLengthOn
+                };
+            }
+            var bEntries = new AeroPartSectionEntry[benchEntries];
+            for (int e = 0; e < benchEntries; e++)
+            {
+                bEntries[e] = new AeroPartSectionEntry
+                {
+                    SectionIndex = e * benchSections / benchEntries,
+                    PartIndex = e % benchParts,
+                    DragFactor = 0.5f,
+                    CentroidPartSpace = new float3(0.1f, 0.2f, -0.1f),
+                    XRefVectorPartSpace = new float3(0f, 1f, 0f),
+                    NRefVectorPartSpace = new float3(1f, 0f, 0f),
+                    AxisPartSpace = new float3(0f, 1f, 0f),
+                    SlenderAxisPartSpace = new float3(0f, 1f, 0f),
+                    SxPartSpace = new float3(1f, 0f, 0f),
+                    SyPartSpace = new float3(0f, 0f, 1f)
+                };
+            }
+            var bKinematics = new AeroPartKinematics[benchParts];
+            var bPredStates = new AeroPredictionPartState[benchParts];
+            var bAccum = new AeroPartForceAccum[benchParts];
+            for (int p = 0; p < benchParts; p++)
+            {
+                bKinematics[p] = new AeroPartKinematics
+                {
+                    LocalVel = new float3(45f, 520f, -20f),
+                    LocalAngVel = new float3(0.02f, -0.01f, 0.03f),
+                    CoMOffset = new float3(0f, 0.05f, 0f),
+                    Valid = 1,
+                    HasForceModifier = 0
+                };
+                float4x4 l2w = float4x4.TRS(new float3(0f, p * 0.2f, 0f), quaternion.EulerXYZ(0.05f, 0.1f, 0.02f), new float3(1f));
+                bPredStates[p] = new AeroPredictionPartState
+                {
+                    WorldToLocal = math.inverse(l2w),
+                    LocalToWorld = l2w,
+                    Rotation = quaternion.EulerXYZ(0.05f, 0.1f, 0.02f),
+                    LocalAngVel = new float3(0.02f, -0.01f, 0.03f),
+                    CoMOffset = new float3(0f, 0.05f, 0f),
+                    Valid = 1
+                };
+            }
+            BurstCurveSegment[] cfMachSegs = FARAeroSection.CrossFlowMachBurstSegments;
+            BurstCurveSegment[] cfReSegs = FARAeroSection.CrossFlowReynoldsBurstSegments;
+            BurstCurveSegment[] dragPseudoSegs = new ExactCurve(new[]
+            {
+                new Keyframe(0f, 3.0f, 0f, -10f),
+                new Keyframe(0.5f, 1.0f, 0f, 0f),
+                new Keyframe(1000f, 1.0f, 0f, 0f)
+            }).BurstSegments;
+
+            Measure("AeroBatch_Flight_400Entries_x100", 2, 10, () =>
+            {
+                double acc = 0;
+                unsafe
+                {
+                    fixed (AeroSectionHeader* hdrPtr = bHeaders)
+                    fixed (AeroPartSectionEntry* entPtr = bEntries)
+                    fixed (AeroPartKinematics* partPtr = bKinematics)
+                    fixed (AeroPartForceAccum* accPtr = bAccum)
+                    fixed (BurstCurveSegment* cfMachPtr = cfMachSegs)
+                    fixed (BurstCurveSegment* cfRePtr = cfReSegs)
+                    {
+                        for (int tick = 0; tick < 100; tick++)
+                        {
+                            AeroSectionBurstKernels.EvaluateFlightBatch(
+                                hdrPtr, entPtr, benchEntries, partPtr, accPtr, benchParts,
+                                1.65f, 5e6f, 0.002f,
+                                cfMachPtr, cfMachSegs.Length, cfRePtr, cfReSegs.Length);
+                            acc += bAccum[0].LocalForce.y;
+                        }
+                    }
+                }
+                sink += acc;
+            });
+
+            Measure("AeroBatch_Predict_400Entries_x100", 2, 10, () =>
+            {
+                double acc = 0;
+                unsafe
+                {
+                    fixed (AeroSectionHeader* hdrPtr = bHeaders)
+                    fixed (AeroPartSectionEntry* entPtr = bEntries)
+                    fixed (AeroPredictionPartState* partPtr = bPredStates)
+                    fixed (BurstCurveSegment* cfMachPtr = cfMachSegs)
+                    fixed (BurstCurveSegment* cfRePtr = cfReSegs)
+                    fixed (BurstCurveSegment* dragRePtr = dragPseudoSegs)
+                    {
+                        for (int tick = 0; tick < 100; tick++)
+                        {
+                            AeroSectionBurstKernels.EvaluatePredictionBatch(
+                                hdrPtr, entPtr, benchEntries, partPtr,
+                                new float3(45f, 520f, -20f), 0.35f, 1.65f, 5e6f, 0.002f,
+                                cfMachPtr, cfMachSegs.Length, cfRePtr, cfReSegs.Length,
+                                dragRePtr, dragPseudoSegs.Length, out AeroPredictionResult res);
+                            acc += res.Force.y;
+                        }
+                    }
+                }
+                sink += acc;
+            });
+
+            // 14. Phase 3: WingBurstKernels SupersonicPressureDiff (50,000 calls) vs Managed reference
+            using (Gas.Gamma(1.4))
+            {
+                BurstCurveSegment[] pmMach = FARAeroUtil.GetPrandtlMeyerBurstSegments(
+                    out BurstCurveSegment[] pmAngle,
+                    out double maxTurnAngle);
+
+                Measure("Wing_SupersonicPressureDiff_50k_Managed", 2, 5, () =>
+                {
+                    double acc = 0;
+                    for (int i = 0; i < 50000; i++)
+                    {
+                        double m = 1.25 + (i & 127) * 0.06;
+                        double aoa = 0.02 + (i & 31) * 0.015;
+                        acc += FARWingAerodynamicModel.GetSupersonicPressureDifferenceManaged(m, aoa, 1.1, 1.4);
+                    }
+                    sink += acc;
+                });
+
+                Measure("Wing_SupersonicPressureDiff_50k_Kernel", 2, 5, () =>
+                {
+                    double acc = 0;
+                    unsafe
+                    {
+                        fixed (BurstCurveSegment* machPtr = pmMach)
+                        fixed (BurstCurveSegment* anglePtr = pmAngle)
+                        {
+                            for (int i = 0; i < 50000; i++)
+                            {
+                                double m = 1.25 + (i & 127) * 0.06;
+                                double aoa = 0.02 + (i & 31) * 0.015;
+                                acc += WingBurstKernels.SupersonicPressureDiff(
+                                    m, aoa, 1.1, 1.4, true, true, maxTurnAngle,
+                                    machPtr, pmMach.Length, anglePtr, pmAngle.Length);
+                            }
+                        }
+                    }
+                    sink += acc;
+                });
+            }
 
             Assert.False(double.IsNaN(sink) || double.IsInfinity(sink));
         }

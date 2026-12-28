@@ -120,6 +120,16 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
         // captured once so worker threads can read plain data. Active only during a parallel sweep.
         private bool _simActive;
         private Vector3d _simCoM;
+        private VesselAeroBatch _sweepAeroBatch;
+        private readonly FARCenterQuery[] _centerSlots = CreateCenterSlots();
+
+        private static FARCenterQuery[] CreateCenterSlots()
+        {
+            var arr = new FARCenterQuery[SimThreadContext.MaxSlots];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new FARCenterQuery();
+            return arr;
+        }
 
         // the stock lifting surfaces on the craft (FARDebugValues.modelFixes), and their snapshot for a
         // parallel sweep's workers
@@ -349,15 +359,27 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
             float pseudoKnudsen = AeroCondition.HasValue ? (float)AeroCondition.Value.PseudoKnudsen : 0;
             var sectionSkinFriction = (float)(skinFriction ?? 0.005);
 
-            var center = new FARCenterQuery();
-            foreach (FARAeroSection aeroSection in _currentAeroSections)
-                aeroSection.PredictionCalculateAeroForces(2,
-                                                          (float)input.machNumber,
-                                                          reynoldsPerLength,
-                                                          pseudoKnudsen,
-                                                          sectionSkinFriction,
-                                                          velocity.normalized,
-                                                          center);
+            FARCenterQuery center = _centerSlots[SimThreadContext.Slot];
+            center.ClearAll();
+            Vector3 velNorm = velocity.normalized;
+            if (!sweep || _sweepAeroBatch == null ||
+                !_sweepAeroBatch.TryEvaluateFrozenPrediction(2,
+                                                             (float)input.machNumber,
+                                                             reynoldsPerLength,
+                                                             pseudoKnudsen,
+                                                             sectionSkinFriction,
+                                                             velNorm,
+                                                             center))
+            {
+                foreach (FARAeroSection aeroSection in _currentAeroSections)
+                    aeroSection.PredictionCalculateAeroForces(2,
+                                                              (float)input.machNumber,
+                                                              reynoldsPerLength,
+                                                              pseudoKnudsen,
+                                                              sectionSkinFriction,
+                                                              velNorm,
+                                                              center);
+            }
 
             Vector3d centerForce = center.force * 1000;
 
@@ -529,6 +551,7 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
                     if (m != null)
                         m.SetSimGeometry(true);
 
+            _sweepAeroBatch = VesselAeroBatch.BakeForSweep(_currentAeroSections);
             _simStock = StockLiftingSurfaces.Capture(_stockModules);
 
             // New slot epoch: the main thread takes slot 0 on its next scratch access (the warm-up cell)
@@ -543,6 +566,7 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
         public void EndParallelSweep()
         {
             _simActive = false;
+            _sweepAeroBatch = null;
             _simStock = StockLiftingSurfaces.None;
             FARAeroUtil.SimAdiabaticIndexOverride = null;
 
