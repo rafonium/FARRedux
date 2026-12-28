@@ -168,6 +168,17 @@ Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified
   - `Hydro_GatherClip_512Tris_x100`: **180.5 µs/tick** (0.18 ms/tick for full 512-tri transform + clip + hydrostatic integration), **0.8 KB floor**, **GC=(0/0/0)**.
   - `Hydro_SumFans_1000Fans_x100`: **28.2 µs/tick** (0.028 ms/tick for 1,000 fans with `math.tanh`), **0.8 KB floor**, **GC=(0/0/0)**.
 
+---
+
+### Post-Phase 4 Polish — Memory, Lifetime & Micro-Overhead Improvements (**COMPLETED**)
+
+Inspired by audit comparison against `KerbalOverEngineering` (`KSP_koe`), integrated cleanly at source level:
+- **Lazy On-Demand Voxel Chunk Pool (`VehicleVoxel.VoxelSetup`):** Eliminated eager upfront allocation of `MAX_CHUNKS_IN_QUEUE` chunks on startup/load (saving ~40–52 MB idle RAM until vessels actually voxelize; chunks still recycle up to `MAX_CHUNKS_IN_QUEUE`), and guarded `MAX_CHUNKS_ALLOWED > 0` on early return.
+- **Deferred `DebugVoxelMesh.Create` (`VehicleVoxel`):** Defers `RunOnMainThread(() => DebugVoxelMesh.Create(...))` until `VisualizeVoxel()` is actually requested, eliminating unnecessary main-thread synchronization and Unity `GameObject`/`Mesh`/`Material` allocations on every revoxelization; releases `debugVessel` reference in `CleanupVoxel()`.
+- **Worker Thread Stack Scrubbing (`VoxelizationThreadpool.ExecuteQueuedVoxelization`):** Clears `task = null` and zeroes 2 KB of worker stack memory via `[NoInlining] ScrubWorkerStack()` immediately after each task so Unity's conservative Boehm GC cannot pin previous vessels/meshes across revoxelizations or scene transitions (while keeping all `VoxelizationThreadpool` fields intact for KOE `FarWorkerLifetime` compatibility).
+- **Fast `CheckAeroStressFailure` & Component-Wise `ApplyForces` (`FARAeroPartModule`):** Replaced `Vector3.ProjectOnPlane(partLocalForce, Vector3.up).magnitude` with squared planar comparison `fx*fx + fz*fz > xzLimit*xzLimit` + `double.MaxValue` early-out (verified by `ShouldFailAeroStressMatchesProjectOnPlaneFormula`), and expanded `ApplyForces` drag/lift scaling to scalar floats.
+- **Flat Crossflow Mach Shortcut (`AeroSectionBurstKernels.CalculateCrossFlowDrag`):** Added constant-`1.2f` fast path on the verified flat `[0, 0.3]` Mach segment to skip binary search + cubic evaluation during low-AoA flight.
+
 *(Original Phase 4 specification preserved below:)*
 
 1. **Pure-C# Fixes:**

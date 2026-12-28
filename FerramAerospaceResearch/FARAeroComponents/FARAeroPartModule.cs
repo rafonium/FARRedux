@@ -802,10 +802,18 @@ namespace FerramAerospaceResearch.FARAeroComponents
             if (float.IsNaN(partLocalTorque.sqrMagnitude))
                 partLocalTorque = Vector3.zero;
 
-            Vector3 localForceTemp = Vector3.Dot(partLocalVelNorm, partLocalForce) * partLocalVelNorm;
-
-            partLocalForce = localForceTemp * part.dragScalar + (partLocalForce - localForceTemp) * part.bodyLiftScalar;
-            partLocalTorque *= part.dragScalar;
+            float dragScalar = part.dragScalar;
+            float liftScalar = part.bodyLiftScalar;
+            float fx = partLocalForce.x, fy = partLocalForce.y, fz = partLocalForce.z;
+            float vx = partLocalVelNorm.x, vy = partLocalVelNorm.y, vz = partLocalVelNorm.z;
+            float along = vx * fx + vy * fy + vz * fz;
+            float px = vx * along, py = vy * along, pz = vz * along;
+            partLocalForce.x = px * dragScalar + (fx - px) * liftScalar;
+            partLocalForce.y = py * dragScalar + (fy - py) * liftScalar;
+            partLocalForce.z = pz * dragScalar + (fz - pz) * liftScalar;
+            partLocalTorque.x *= dragScalar;
+            partLocalTorque.y *= dragScalar;
+            partLocalTorque.z *= dragScalar;
 
             part.dragScalar = 0;
             part.bodyLiftScalar = 0;
@@ -1129,10 +1137,23 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private void CheckAeroStressFailure()
         {
-            if (partForceMaxY * (1 + part.submergedPortion * 1000) < partLocalForce.y ||
-                Vector3.ProjectOnPlane(partLocalForce, Vector3.up).magnitude >
-                partForceMaxXZ * (1 + part.submergedPortion * 1000))
+            if (partForceMaxY == double.MaxValue && partForceMaxXZ == double.MaxValue)
+                return;
+            if (ShouldFailAeroStress(partLocalForce, partForceMaxY, partForceMaxXZ, part.submergedPortion))
                 ApplyAeroStressFailure();
+        }
+
+        internal static bool ShouldFailAeroStress(Vector3 force, double maxY, double maxXZ, double submergedPortion)
+        {
+            double factor = 1.0 + submergedPortion * 1000.0;
+            if (maxY * factor < force.y)
+                return true;
+            if (maxXZ >= 1e150)
+                return false;
+            double xzLimit = maxXZ * factor;
+            double fx = force.x;
+            double fz = force.z;
+            return fx * fx + fz * fz > xzLimit * xzLimit;
         }
 
         private void ApplyAeroStressFailure()

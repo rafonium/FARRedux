@@ -45,6 +45,7 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace FerramAerospaceResearch.FARThreading
@@ -118,10 +119,28 @@ namespace FerramAerospaceResearch.FARThreading
                 }
 
                 if (task != null)
+                {
                     task();
+                    // Clear the delegate reference and scrub stale stack pointers before sleeping
+                    // so Unity's conservative Boehm GC cannot pin prior vessels/meshes across scenes.
+                    task = null;
+                    ScrubWorkerStack();
+                }
                 else
+                {
                     break;
+                }
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static unsafe void ScrubWorkerStack()
+        {
+            const int scrubBytes = 2048;
+            byte* pad = stackalloc byte[scrubBytes];
+            long* words = (long*)pad;
+            for (int i = 0; i < scrubBytes / sizeof(long); i++)
+                words[i] = 0;
         }
 
         public void QueueVoxelization(Action voxelAction)

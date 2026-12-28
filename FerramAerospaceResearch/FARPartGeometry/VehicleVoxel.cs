@@ -76,6 +76,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
         [ThreadStatic] private static VoxelWrite[] tlsWriteBuffer;
 
         private readonly object _locker = new object();
+        private Vessel debugVessel;
         private DebugVoxelMesh voxelMesh;
 
         private double invElementSize;
@@ -93,11 +94,9 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         private VehicleVoxel(Vessel vessel)
         {
-            VoxelizationThreadpool.Instance.RunOnMainThread(() =>
-            {
-                voxelMesh = DebugVoxelMesh.Create(vessel == null ? null : vessel.vesselTransform);
-                voxelMesh.gameObject.SetActive(false);
-            });
+            // Defer DebugVoxelMesh.Create (and its main-thread Unity GameObject/Mesh/Material allocation)
+            // until VisualizeVoxel is actually requested.
+            debugVessel = vessel;
         }
 
         public double ElementSize { get; private set; }
@@ -166,17 +165,21 @@ namespace FerramAerospaceResearch.FARPartGeometry
                     (int)Math.Ceiling(FARSettingsScenarioModule.VoxelSettings.numVoxelsControllableVessel * 0.034375);
 
                 bool sameFormat = clearedChunks.Count == 0 || clearedChunks.Peek().HighRes == useHigherResVoxels;
-                if (MAX_CHUNKS_IN_QUEUE == chunksForQueue && sameFormat)
+                if (MAX_CHUNKS_IN_QUEUE == chunksForQueue && MAX_CHUNKS_ALLOWED > 0 && sameFormat)
                     return;
 
-                clearedChunks.Clear();
+                if (!sameFormat)
+                    clearedChunks.Clear();
+                else
+                    while (clearedChunks.Count > chunksForQueue)
+                        clearedChunks.Pop();
+
                 MAX_CHUNKS_IN_QUEUE = chunksForQueue;
                 MAX_CHUNKS_ALLOWED = (int)Math.Ceiling(1.5 * MAX_CHUNKS_IN_QUEUE);
 
                 ThreadSafeDebugLogger.Info("" + MAX_CHUNKS_IN_QUEUE + " " + MAX_CHUNKS_ALLOWED);
-                for (int i = 0; i < MAX_CHUNKS_IN_QUEUE; i++)
-                    clearedChunks.Push(new VoxelChunk(0, Vector3d.zero, 0, 0, 0, null, null, null, useHigherResVoxels));
-
+                // Allocate chunks lazily on demand in GetOrCreateChunk / ApplyWriteBatch instead of
+                // eagerly pre-allocating MAX_CHUNKS_IN_QUEUE upfront; chunks are still recycled up to this cap.
                 clearedChunks.TrimExcess();
             }
         }
@@ -445,6 +448,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
         {
             RecycleVoxelChunks();
             ClearVisualVoxels();
+            debugVessel = null;
         }
 
         public void RecycleVoxelChunks()
@@ -1336,6 +1340,18 @@ namespace FerramAerospaceResearch.FARPartGeometry
         public void VisualizeVoxel(Matrix4x4 vesselLocalToWorldMatrix)
         {
             FARLogger.Debug("Creating visual voxels");
+            if (voxelMesh == null)
+            {
+                VoxelizationThreadpool.Instance.RunOnMainThread(() =>
+                {
+                    if (voxelMesh == null)
+                    {
+                        Vessel v = debugVessel;
+                        voxelMesh = DebugVoxelMesh.Create(v == null ? null : v.vesselTransform);
+                        voxelMesh.gameObject.SetActive(false);
+                    }
+                });
+            }
             Matrix4x4 vesselLocalToVoxelMeshMatrix = voxelMesh.transform.worldToLocalMatrix * vesselLocalToWorldMatrix;
             var builder = new DebugVoxel.Builder();
             var tintMap = new PartTint();

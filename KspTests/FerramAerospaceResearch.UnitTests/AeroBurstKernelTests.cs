@@ -414,6 +414,7 @@ namespace FerramAerospaceResearch.UnitTests
             {
                 (float mach, float rePerLen, float knudsen, float cf, bool faceNormal, bool finiteLen)[] cases =
                 {
+                    (0.20f, 1.5e5f, 0.0f, 0.0048f, false, false), // exercises flat [0, 0.3] crossFlowMach fast path
                     (0.35f, 2.5e5f, 0.0f, 0.0045f, false, false),
                     (0.92f, 4.0e6f, 0.001f, 0.0032f, true, true),
                     (2.40f, 1.5e7f, 0.005f, 0.0024f, true, true),
@@ -592,6 +593,33 @@ namespace FerramAerospaceResearch.UnitTests
             double amtTol = 1e-4 * Math.Max(1.0, Math.Abs(ctx.Center.amount));
             Assert.True(Math.Abs(ctx.Center.amount - actual.Amount) <= amtTol,
                         $"Prediction Amount mismatch: expected={ctx.Center.amount}, actual={actual.Amount}");
+        }
+
+        [SkippableFact]
+        public void ShouldFailAeroStressMatchesProjectOnPlaneFormula()
+        {
+            UnityRuntime.Require();
+            var rng = new System.Random(5150);
+            double[] submergedCases = { 0.0, 0.01, 0.5, 1.0 };
+            for (int i = 0; i < 400; i++)
+            {
+                var f = new Vector3(
+                    (float)(rng.NextDouble() * 400 - 200),
+                    (float)(rng.NextDouble() * 400 - 200),
+                    (float)(rng.NextDouble() * 400 - 200));
+                double maxY = i % 10 == 0 ? double.MaxValue : rng.NextDouble() * 300;
+                double maxXZ = i % 11 == 0 ? double.MaxValue : rng.NextDouble() * 300;
+                double sub = submergedCases[i % submergedCases.Length];
+
+                bool expected = maxY * (1.0 + sub * 1000.0) < f.y ||
+                                Vector3.ProjectOnPlane(f, Vector3.up).magnitude > maxXZ * (1.0 + sub * 1000.0);
+                bool actual = FARAeroPartModule.ShouldFailAeroStress(f, maxY, maxXZ, sub);
+                Assert.Equal(expected, actual);
+            }
+
+            // Verify max-value early-out and NaN safety
+            Assert.False(FARAeroPartModule.ShouldFailAeroStress(new Vector3(1e10f, 1e10f, 1e10f), double.MaxValue, double.MaxValue, 0.0));
+            Assert.False(FARAeroPartModule.ShouldFailAeroStress(new Vector3(float.NaN, float.NaN, float.NaN), 10.0, 10.0, 0.0));
         }
 
         private static void AssertVectorClose(Vector3 expected, Vector3 actual, float relTol, string label)

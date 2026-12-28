@@ -238,6 +238,17 @@ namespace FerramAerospaceResearch.Aero
             if (crossFlowMach > 0.5f)
                 return EvaluateCurve(cfMachSegs, cfMachCount, crossFlowMach);
 
+            // Fast path on the flat [0, 0.3] segment of FAR's crossFlowDragMachCurve (constant 1.2f, reynoldsInfluenceFactor == 1f)
+            if (crossFlowMach >= 0f && crossFlowMach <= 0.3f &&
+                cfMachCount >= 2 &&
+                cfMachSegs[0].Time == 0f && cfMachSegs[0].Value == 1.2f &&
+                cfMachSegs[0].C0 == 0f && cfMachSegs[0].C1 == 0f && cfMachSegs[0].C2 == 0f &&
+                cfMachSegs[1].Time == 0.3f)
+            {
+                float reDrag = EvaluateCurve(cfReSegs, cfReCount, crossFlowReynolds);
+                return ((reDrag - 1f) + 1f) * 1.2f;
+            }
+
             float reynoldsInfluenceFactor = 1f;
             if (crossFlowMach > 0.4f)
                 reynoldsInfluenceFactor -= (crossFlowMach - 0.4f) * 10f;
