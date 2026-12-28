@@ -1,4 +1,7 @@
 <Project>
+  <!-- Inherit ksp-mod-dev safety targets and portable net48 reference assemblies when built in workspace -->
+  <Import Project="$(KspDevRoot)Directory.Build.targets" Condition="'$(KspDevRoot)' != '' and Exists('$(KspDevRoot)Directory.Build.targets')" />
+
   <Target Name="FARPostBuild" AfterTargets="Build" Condition=" '$(PostBuildCommand)' != '' ">
     <Exec Command="$(PostBuildCommand) &quot;$(TargetPath)&quot;" WorkingDirectory="$(MSBuildThisFileDirectory)" />
   </Target>

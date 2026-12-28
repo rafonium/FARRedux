@@ -104,3 +104,10 @@ Unity/FerramAerospaceResearch*/.idea
 # burst compiler
 Logs/*
 Unity/FerramAerospaceResearch/Screenshots/
+
+# local scratch / packaging artifacts
+work/
+*.zip
+__pycache__/
+.DS_Store
+Thumbs.db

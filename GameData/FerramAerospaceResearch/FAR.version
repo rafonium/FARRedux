@@ -1,10 +1,10 @@
 {
-  "NAME"     : "Ferram Aerospace Research",
-  "DOWNLOAD" : "https://github.com/dkavolis/Ferram-Aerospace-Research/releases",
-  "URL"      : "https://raw.githubusercontent.com/dkavolis/Ferram-Aerospace-Research/master/GameData/FerramAerospaceResearch/FAR.version",
+  "NAME"     : "Ferram Aerospace Research Redux",
+  "DOWNLOAD" : "https://github.com/rafonium/FARRedux/releases",
+  "URL"      : "https://raw.githubusercontent.com/rafonium/FARRedux/main/GameData/FerramAerospaceResearch/FAR.version",
   "GITHUB" : {
-    "USERNAME"   : "dkavolis",
-    "REPOSITORY" : "Ferram-Aerospace-Research"
+    "USERNAME"   : "rafonium",
+    "REPOSITORY" : "FARRedux"
   },
   "VERSION" : {
     "MAJOR" : 0,

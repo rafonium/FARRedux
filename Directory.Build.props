@@ -1,9 +1,18 @@
 <Project>
+  <!-- Inherit shared KSP 1.12.5 paths when built inside ksp-mod-dev (stays standalone outside it) -->
+  <PropertyGroup>
+    <_ParentDirectoryBuildProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))</_ParentDirectoryBuildProps>
+  </PropertyGroup>
+  <Import Project="$(_ParentDirectoryBuildProps)" Condition="'$(_ParentDirectoryBuildProps)' != '' and Exists('$(_ParentDirectoryBuildProps)')" />
+
   <!-- buildtools reads the variables in this file, keep MSBuild-only properties in Common.props -->
   <PropertyGroup>
     <KSP_DATA_DIRNAME>KSP_x64_Data</KSP_DATA_DIRNAME>
     <UNITY_EDITOR_MANAGED_DIR>C:\Program Files\Unity\Hub\Editor\2019.4.18f1\Editor\Data\Managed\UnityEngine</UNITY_EDITOR_MANAGED_DIR>
-    <PostBuildCommand>python -m buildtools postbuild --dump-events -f config.json -c "$(Configuration)" -t</PostBuildCommand>
+    <KSP_DIR_BUILD Condition="'$(KSP_DIR_BUILD)' == '' and '$(KspDir)' != ''">$(KspDir.TrimEnd('\'))</KSP_DIR_BUILD>
+    <KSP_DIR_BUILD Condition="'$(KSP_DIR_BUILD)' == '' and '$(KSP_DIR)' != ''">$(KSP_DIR.TrimEnd('\'))</KSP_DIR_BUILD>
+    <PostBuildCommand Condition="'$(PostBuildCommand)' == '' and Exists('$(MSBuildThisFileDirectory)buildtools\__init__.py')">python -m buildtools postbuild --dump-events -f config.json -c "$(Configuration)" -t</PostBuildCommand>
+    <KspDevVerifyOutput Condition="'$(KspDevRoot)' != ''">true</KspDevVerifyOutput>
   </PropertyGroup>
   <Import Project="Directory.Build.props.user" Condition=" Exists('Directory.Build.props.user') " />
   <Import Project="$(MSBuildThisFileDirectory)Common.props" />
