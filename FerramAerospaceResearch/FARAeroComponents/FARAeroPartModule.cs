@@ -726,27 +726,47 @@ namespace FerramAerospaceResearch.FARAeroComponents
         /// part.buoyancy is scaled down while the part is dry, before it touches. FAR's hydrodynamics, once it has taken a
         /// part's buoyancy over (its pressure, or stock's held to its mesh), is left to it.
         /// </summary>
+        // Cached inputs for HoldStockDisplacement to skip redundant DragCubes math on dry parts below 5 km.
+        private bool dispCacheValid;
+        private bool dispCacheHasOverride;
+        private Vector3 dispCacheSize;
+        private float dispCacheA0, dispCacheA2, dispCacheA4, dispCacheBuoyancy;
+
         private void HoldStockDisplacement()
         {
-            PartBuoyancy pb = part.partBuoyancy;
             Part prefab = part.partInfo?.partPrefab;
             // (buoyancy from shape off: stock's as it is, the prefab's given back)
             if (!FARDebugValues.shapeBuoyancy)
             {
+                dispCacheValid = false;
                 if (buoyancyScaled && prefab != null)
                     part.buoyancy = prefab.buoyancy;
                 buoyancyScaled = false;
                 return;
             }
+            PartBuoyancy pb = part.partBuoyancy;
             if (pb == null || prefab == null || vessel == null || vessel.mainBody == null || !vessel.mainBody.ocean ||
                 vessel.altitude > 5000 || hydrodynamics != null && hydrodynamics.StockBuoyancy >= 0)
+            {
+                dispCacheValid = false;
                 return;
-            double scale = 1;
+            }
             Vector3 s = part.DragCubes.WeightedSize;
             float[] a = part.DragCubes.WeightedArea;
-            if (!part.DragCubes.None && pb.overrideCube == null && a != null && a.Length >= 6 && s.x > 0 && s.y > 0 && s.z > 0)
+            bool hasOverride = pb.overrideCube != null;
+            bool validCubes = !part.DragCubes.None && !hasOverride && a != null && a.Length >= 6 && s.x > 0 && s.y > 0 && s.z > 0;
+            float a0 = validCubes ? a[0] : 0f, a2 = validCubes ? a[2] : 0f, a4 = validCubes ? a[4] : 0f;
+            if (dispCacheValid &&
+                dispCacheHasOverride == hasOverride &&
+                dispCacheBuoyancy == part.buoyancy &&
+                dispCacheSize == s &&
+                dispCacheA0 == a0 && dispCacheA2 == a2 && dispCacheA4 == a4)
+                return;
+
+            double scale = 1;
+            if (validCubes)
             {
-                double xP = a[0] / (s.y * s.z), yP = a[2] / (s.x * s.z), zP = a[4] / (s.x * s.y);
+                double xP = a0 / (s.y * s.z), yP = a2 / (s.x * s.z), zP = a4 / (s.x * s.y);
                 double over = (Math.Min(xP, zP) + 2 * xP * zP) / 3 * yP;
                 if (over > 1 && !double.IsInfinity(over))
                     scale = 1 / over;
@@ -761,6 +781,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 part.buoyancy = prefab.buoyancy;
                 buoyancyScaled = false;
             }
+
+            dispCacheHasOverride = hasOverride;
+            dispCacheSize = s;
+            dispCacheA0 = a0;
+            dispCacheA2 = a2;
+            dispCacheA4 = a4;
+            dispCacheBuoyancy = part.buoyancy;
+            dispCacheValid = true;
         }
 
         internal void ApplyForces(VesselHydrodynamics hydro)

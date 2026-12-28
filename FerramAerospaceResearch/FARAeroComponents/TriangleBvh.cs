@@ -1,188 +1,78 @@
 using System;
-using System.Collections.Generic;
+using FerramAerospaceResearch.Geometry.Hydro;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace FerramAerospaceResearch.FARAeroComponents
 {
     /// <summary>
-    /// Triangles in a bounding volume hierarchy, for "does this ray meet any of them" (PartHydrodynamics' enclosed and
-    /// shadowed faces: a face's rays against its part's mesh and its neighbours'). Built by splitting the triangles'
-    /// centroids at the middle of their longest axis, a leaf at a few triangles; a ray visits only the boxes it passes
-    /// through, the nearest child first, and stops at its first hit.
+    /// Triangles in a flat, cache-coherent bounding volume hierarchy backed by <see cref="BvhBurstKernels"/>.
+    /// Built by splitting centroids at the midpoint of their longest axis down to leaves of 4 contiguous triangles;
+    /// traversal uses stack-allocated stacks (100% thread-safe, zero heap allocation per query).
     /// </summary>
     internal sealed class TriangleBvh
     {
-        private const int LeafSize = 4;
+        private const int MaxRetainedScratch = 65536;
 
-        private readonly Vector3[] a, e1, e2;
-        private readonly int[] order;   // triangle indices, each leaf's a run of them
-        // the nodes: their boxes, and for an inner node its children (left, right), for a leaf its run (first, count);
-        // as they are built
-        private List<Vector3> min = new List<Vector3>(), max = new List<Vector3>();
-        private List<int> left = new List<int>(), right = new List<int>(), first = new List<int>(), count = new List<int>();
-        // ... and built, for the rays (in plain floats: Mono calls each Vector3 operator and indexer, and a List's):
-        // a node's box 6 floats (its min, its max)
-        private readonly float[] box;
-        private readonly int[] nodeLeft, nodeRight, nodeFirst, nodeCount;
+        [ThreadStatic] private static float3[] tlsCentroids;
+        [ThreadStatic] private static BvhNode[] tlsNodes;
+
+        internal readonly BvhNode[] Nodes;
+        internal readonly BvhTri[] Tris;
+        internal readonly int TriCount;
 
         /// <summary>The triangles (corner a, edges e1 and e2), indexed as given.</summary>
-        public TriangleBvh(Vector3[] a, Vector3[] e1, Vector3[] e2)
+        public unsafe TriangleBvh(Vector3[] a, Vector3[] e1, Vector3[] e2)
         {
-            this.a = a;
-            this.e1 = e1;
-            this.e2 = e2;
-            int n = a.Length;
-            order = new int[n];
-            var centroid = new Vector3[n];
-            for (int i = 0; i < n; i++)
+            int n = a != null ? a.Length : 0;
+            TriCount = n;
+            if (n == 0)
             {
-                order[i] = i;
-                centroid[i] = a[i] + (e1[i] + e2[i]) / 3;
+                Nodes = Array.Empty<BvhNode>();
+                Tris = Array.Empty<BvhTri>();
+                return;
             }
-            if (n > 0)
-                Build(0, n, centroid);
-            int nodes = min.Count;
-            box = new float[6 * nodes];
-            for (int i = 0; i < nodes; i++)
-            {
-                Vector3 lo = min[i], hi = max[i];
-                box[6 * i] = lo.x;
-                box[6 * i + 1] = lo.y;
-                box[6 * i + 2] = lo.z;
-                box[6 * i + 3] = hi.x;
-                box[6 * i + 4] = hi.y;
-                box[6 * i + 5] = hi.z;
-            }
-            nodeLeft = left.ToArray();
-            nodeRight = right.ToArray();
-            nodeFirst = first.ToArray();
-            nodeCount = count.ToArray();
-            min = max = null;
-            left = right = first = count = null;
-        }
 
-        private int Build(int from, int to, Vector3[] centroid)
-        {
-            Vector3 lo = Vector3.positiveInfinity, hi = Vector3.negativeInfinity, clo = lo, chi = hi;
-            for (int i = from; i < to; i++)
-            {
-                int t = order[i];
-                Vector3 p0 = a[t], p1 = p0 + e1[t], p2 = p0 + e2[t];
-                lo = Vector3.Min(lo, Vector3.Min(p0, Vector3.Min(p1, p2)));
-                hi = Vector3.Max(hi, Vector3.Max(p0, Vector3.Max(p1, p2)));
-                clo = Vector3.Min(clo, centroid[t]);
-                chi = Vector3.Max(chi, centroid[t]);
-            }
-            int node = min.Count;
-            min.Add(lo);
-            max.Add(hi);
-            left.Add(-1);
-            right.Add(-1);
-            first.Add(from);
-            count.Add(to - from);
-            if (to - from <= LeafSize)
-                return node;
-            Vector3 ext = chi - clo;
-            int axis = ext.x >= ext.y && ext.x >= ext.z ? 0 : ext.y >= ext.z ? 1 : 2;
-            float split = 0.5f * (clo[axis] + chi[axis]);
-            int mid = from;
-            for (int i = from; i < to; i++)
-                if (centroid[order[i]][axis] < split)
-                {
-                    (order[i], order[mid]) = (order[mid], order[i]);
-                    mid++;
-                }
-            if (mid == from || mid == to)
-                mid = (from + to) / 2;   // (every centroid alike along it: halved as they are)
-            int l = Build(from, mid, centroid), r = Build(mid, to, centroid);
-            left[node] = l;
-            right[node] = r;
-            count[node] = 0;
-            return node;
-        }
+            Tris = new BvhTri[n];
+            int maxNodes = 2 * n;
 
-        // the ray's entry into a box (its distance; +infinity: it misses it); the ray's origin and 1 / its direction
-        private float Enter(int node, float ox, float oy, float oz, float ix, float iy, float iz)
-        {
-            float[] b = box;
-            int at = 6 * node;
-            float t0 = 0, t1 = float.PositiveInfinity;
-            float lo = b[at], hi = b[at + 3];
-            float ta = (lo - ox) * ix, tb = (hi - ox) * ix;
-            if (float.IsNaN(ta) || float.IsNaN(tb))
+            float3[] centroids = tlsCentroids;
+            if (centroids == null || centroids.Length < n)
             {
-                // parallel to these faces: in the slab or not
-                if (ox < lo || ox > hi)
-                    return float.PositiveInfinity;
+                centroids = new float3[Math.Max(n, 256)];
+                if (centroids.Length <= MaxRetainedScratch)
+                    tlsCentroids = centroids;
             }
-            else
-            {
-                if (ta > tb)
-                {
-                    float s = ta;
-                    ta = tb;
-                    tb = s;
-                }
-                if (ta > t0)
-                    t0 = ta;
-                if (tb < t1)
-                    t1 = tb;
-                if (t0 > t1)
-                    return float.PositiveInfinity;
-            }
-            lo = b[at + 1];
-            hi = b[at + 4];
-            ta = (lo - oy) * iy;
-            tb = (hi - oy) * iy;
-            if (float.IsNaN(ta) || float.IsNaN(tb))
-            {
-                if (oy < lo || oy > hi)
-                    return float.PositiveInfinity;
-            }
-            else
-            {
-                if (ta > tb)
-                {
-                    float s = ta;
-                    ta = tb;
-                    tb = s;
-                }
-                if (ta > t0)
-                    t0 = ta;
-                if (tb < t1)
-                    t1 = tb;
-                if (t0 > t1)
-                    return float.PositiveInfinity;
-            }
-            lo = b[at + 2];
-            hi = b[at + 5];
-            ta = (lo - oz) * iz;
-            tb = (hi - oz) * iz;
-            if (float.IsNaN(ta) || float.IsNaN(tb))
-            {
-                if (oz < lo || oz > hi)
-                    return float.PositiveInfinity;
-            }
-            else
-            {
-                if (ta > tb)
-                {
-                    float s = ta;
-                    ta = tb;
-                    tb = s;
-                }
-                if (ta > t0)
-                    t0 = ta;
-                if (tb < t1)
-                    t1 = tb;
-                if (t0 > t1)
-                    return float.PositiveInfinity;
-            }
-            return t0;
-        }
 
-        // (the nodes yet to visit; grown as a ray needs)
-        private int[] stack = new int[64];
+            BvhNode[] tmpNodes = tlsNodes;
+            if (tmpNodes == null || tmpNodes.Length < maxNodes)
+            {
+                tmpNodes = new BvhNode[Math.Max(maxNodes, 512)];
+                if (tmpNodes.Length <= MaxRetainedScratch * 2)
+                    tlsNodes = tmpNodes;
+            }
+
+            int nodeCount;
+            fixed (Vector3* aPtr = a)
+            fixed (Vector3* e1Ptr = e1)
+            fixed (Vector3* e2Ptr = e2)
+            fixed (BvhNode* nodePtr = tmpNodes)
+            fixed (BvhTri* triPtr = Tris)
+            fixed (float3* centPtr = centroids)
+            {
+                nodeCount = BvhBurstKernels.Build(
+                    (float3*)aPtr,
+                    (float3*)e1Ptr,
+                    (float3*)e2Ptr,
+                    n,
+                    nodePtr,
+                    triPtr,
+                    centPtr);
+            }
+
+            Nodes = new BvhNode[nodeCount];
+            Array.Copy(tmpNodes, Nodes, nodeCount);
+        }
 
         /// <summary>
         /// Moller and Trumbore's: where the line from o along d meets the triangle (corner a, edges e1 and e2), t along
@@ -208,136 +98,102 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return true;
         }
 
-        // Ray on triangle j, in plain floats
-        private bool Hit(int j, float ox, float oy, float oz, float dx, float dy, float dz, out float t)
-        {
-            t = 0;
-            ref Vector3 f1 = ref e1[j];
-            ref Vector3 f2 = ref e2[j];
-            float e1x = f1.x, e1y = f1.y, e1z = f1.z, e2x = f2.x, e2y = f2.y, e2z = f2.z;
-            float px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
-            float det = e1x * px + e1y * py + e1z * pz;
-            if (Math.Abs(det) < 1e-12f)
-                return false;
-            float invDet = 1 / det;
-            ref Vector3 c = ref a[j];
-            float sx = ox - c.x, sy = oy - c.y, sz = oz - c.z;
-            float u = (sx * px + sy * py + sz * pz) * invDet;
-            if (u < 0 || u > 1)
-                return false;
-            float qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x;
-            float v = (dx * qx + dy * qy + dz * qz) * invDet;
-            if (v < 0 || u + v > 1)
-                return false;
-            t = (e2x * qx + e2y * qy + e2z * qz) * invDet;
-            return true;
-        }
-
         /// <summary>
         /// How far along the ray from o along d the nearest triangle (not skip) beyond 0.1 mm is (d's length a unit;
         /// infinity: none). AnyHit(o, d, skip, tMax) is NearestHit(o, d, skip) &lt; tMax.
         /// </summary>
-        public float NearestHit(Vector3 o, Vector3 d, int skip)
+        public unsafe float NearestHit(Vector3 o, Vector3 d, int skip)
         {
-            float best = float.PositiveInfinity;
-            if (a.Length == 0)
-                return best;
-            float ox = o.x, oy = o.y, oz = o.z, dx = d.x, dy = d.y, dz = d.z, ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
-            int[] st = stack;
-            int sp = 0;
-            if (Enter(0, ox, oy, oz, ix, iy, iz) < best)
-                st[sp++] = 0;
-            while (sp > 0)
+            if (TriCount == 0)
+                return float.PositiveInfinity;
+            fixed (BvhNode* nodePtr = Nodes)
+            fixed (BvhTri* triPtr = Tris)
             {
-                int node = st[--sp];
-                int n = nodeCount[node];
-                if (n > 0)
-                {
-                    for (int i = nodeFirst[node], end = i + n; i < end; i++)
-                    {
-                        int j = order[i];
-                        if (j != skip && Hit(j, ox, oy, oz, dx, dy, dz, out float t) && t > 1e-4f && t < best)
-                            best = t;
-                    }
-                    continue;
-                }
-                int l = nodeLeft[node], r = nodeRight[node];
-                float tl = Enter(l, ox, oy, oz, ix, iy, iz), tr = Enter(r, ox, oy, oz, ix, iy, iz);
-                if (sp + 2 > st.Length)
-                {
-                    Array.Resize(ref stack, 2 * st.Length);
-                    st = stack;
-                }
-                // the nearer one popped first; a box entered past the best hit holds nothing nearer
-                if (tl <= tr)
-                {
-                    if (tr < best)
-                        st[sp++] = r;
-                    if (tl < best)
-                        st[sp++] = l;
-                }
-                else
-                {
-                    if (tl < best)
-                        st[sp++] = l;
-                    if (tr < best)
-                        st[sp++] = r;
-                }
+                return BvhBurstKernels.NearestHit(
+                    nodePtr,
+                    triPtr,
+                    TriCount,
+                    new float3(o.x, o.y, o.z),
+                    new float3(d.x, d.y, d.z),
+                    skip);
             }
-            return best;
         }
 
         /// <summary>Whether the ray from o along d meets a triangle (not skip) beyond 0.1 mm (and within tMax, d's length a unit).</summary>
-        public bool AnyHit(Vector3 o, Vector3 d, int skip, float tMax = float.PositiveInfinity)
+        public unsafe bool AnyHit(Vector3 o, Vector3 d, int skip, float tMax = float.PositiveInfinity)
         {
-            if (a.Length == 0)
+            if (TriCount == 0)
                 return false;
-            float ox = o.x, oy = o.y, oz = o.z, dx = d.x, dy = d.y, dz = d.z, ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
-            int[] st = stack;
-            int sp = 0;
-            if (Enter(0, ox, oy, oz, ix, iy, iz) < float.PositiveInfinity)
-                st[sp++] = 0;
-            while (sp > 0)
+            fixed (BvhNode* nodePtr = Nodes)
+            fixed (BvhTri* triPtr = Tris)
             {
-                int node = st[--sp];
-                int n = nodeCount[node];
-                if (n > 0)
-                {
-                    for (int i = nodeFirst[node], end = i + n; i < end; i++)
-                    {
-                        int j = order[i];
-                        if (j != skip && Hit(j, ox, oy, oz, dx, dy, dz, out float t) && t > 1e-4f && t < tMax)
-                            return true;
-                    }
-                    continue;
-                }
-                int l = nodeLeft[node], r = nodeRight[node];
-                float tl = Enter(l, ox, oy, oz, ix, iy, iz), tr = Enter(r, ox, oy, oz, ix, iy, iz);
-                if (tl > tMax)
-                    tl = float.PositiveInfinity;
-                if (tr > tMax)
-                    tr = float.PositiveInfinity;
-                if (sp + 2 > st.Length)
-                {
-                    Array.Resize(ref stack, 2 * st.Length);
-                    st = stack;
-                }
-                // the nearer one popped first
-                if (tl <= tr)
-                {
-                    if (tr < float.PositiveInfinity)
-                        st[sp++] = r;
-                    if (tl < float.PositiveInfinity)
-                        st[sp++] = l;
-                }
-                else
-                {
-                    if (tl < float.PositiveInfinity)
-                        st[sp++] = l;
-                    st[sp++] = r;
-                }
+                return BvhBurstKernels.AnyHit(
+                    nodePtr,
+                    triPtr,
+                    TriCount,
+                    new float3(o.x, o.y, o.z),
+                    new float3(d.x, d.y, d.z),
+                    skip,
+                    tMax);
             }
-            return false;
+        }
+
+        /// <summary>
+        /// Evaluates contact and dry face sets for <paramref name="srcVerts"/>/<paramref name="srcTris"/>
+        /// against this BVH in a single O(T_a log T_b) Burst pass.
+        /// </summary>
+        internal unsafe void ComputeContacts(
+            Vector3[] srcVerts,
+            int[] srcTris,
+            int srcTriCount,
+            Matrix4x4 toOther,
+            Bounds expandedOtherBounds,
+            float contactProbe,
+            float contactTouch,
+            int[] outContacts,
+            out int contactCount,
+            int[] outDry,
+            out int dryCount)
+        {
+            if (TriCount == 0 || srcTriCount == 0)
+            {
+                contactCount = 0;
+                dryCount = 0;
+                return;
+            }
+
+            float4x4 mat = new float4x4(
+                new float4(toOther.m00, toOther.m10, toOther.m20, toOther.m30),
+                new float4(toOther.m01, toOther.m11, toOther.m21, toOther.m31),
+                new float4(toOther.m02, toOther.m12, toOther.m22, toOther.m32),
+                new float4(toOther.m03, toOther.m13, toOther.m23, toOther.m33));
+            Vector3 bMin = expandedOtherBounds.min;
+            Vector3 bMax = expandedOtherBounds.max;
+
+            fixed (Vector3* vPtr = srcVerts)
+            fixed (int* tPtr = srcTris)
+            fixed (BvhNode* nodePtr = Nodes)
+            fixed (BvhTri* triPtr = Tris)
+            fixed (int* cPtr = outContacts)
+            fixed (int* dPtr = outDry)
+            {
+                BvhBurstKernels.ComputeContacts(
+                    (float3*)vPtr,
+                    tPtr,
+                    srcTriCount,
+                    ref mat,
+                    new float3(bMin.x, bMin.y, bMin.z),
+                    new float3(bMax.x, bMax.y, bMax.z),
+                    nodePtr,
+                    triPtr,
+                    TriCount,
+                    contactProbe,
+                    contactTouch,
+                    cPtr,
+                    out contactCount,
+                    dPtr,
+                    out dryCount);
+            }
         }
     }
 }

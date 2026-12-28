@@ -8,6 +8,7 @@ using ferram4;
 using FerramAerospaceResearch.Aero;
 using FerramAerospaceResearch.FARAeroComponents;
 using FerramAerospaceResearch.FARPartGeometry;
+using FerramAerospaceResearch.Geometry.Hydro;
 using FerramAerospaceResearch.Geometry.Voxel;
 using FerramAerospaceResearch.Threading;
 using Unity.Mathematics;
@@ -582,6 +583,135 @@ namespace FerramAerospaceResearch.UnitTests
                     sink += acc;
                 });
             }
+
+            // 15. Phase 4: Hydro BVH ComputeContacts (512x512 tris), Gather Clip (512 tris x 100), and Tanh Fan Sum (1000 x 100)
+            const int hRings = 16, hSegs = 16;
+            var hVertsList = new List<Vector3>();
+            var hTrisList = new List<int>();
+            for (int r = 0; r <= hRings; r++)
+            {
+                float y = -2f + 4f * r / hRings;
+                for (int s = 0; s < hSegs; s++)
+                {
+                    float a = (float)(2.0 * Math.PI * s / hSegs);
+                    hVertsList.Add(new Vector3(Mathf.Cos(a) * 1.2f, y, Mathf.Sin(a) * 1.2f));
+                }
+            }
+            for (int r = 0; r < hRings; r++)
+            {
+                for (int s = 0; s < hSegs; s++)
+                {
+                    int sn = (s + 1) % hSegs;
+                    int v00 = r * hSegs + s, v10 = r * hSegs + sn;
+                    int v01 = (r + 1) * hSegs + s, v11 = (r + 1) * hSegs + sn;
+                    hTrisList.Add(v00); hTrisList.Add(v01); hTrisList.Add(v10);
+                    hTrisList.Add(v10); hTrisList.Add(v01); hTrisList.Add(v11);
+                }
+            }
+            Vector3[] hVerts = hVertsList.ToArray();
+            int[] hTris = hTrisList.ToArray();
+            int hTriCount = hTris.Length / 3;
+            var hTa = new Vector3[hTriCount];
+            var hTe1 = new Vector3[hTriCount];
+            var hTe2 = new Vector3[hTriCount];
+            for (int i = 0; i < hTriCount; i++)
+            {
+                Vector3 va = hVerts[hTris[3 * i]];
+                hTa[i] = va;
+                hTe1[i] = hVerts[hTris[3 * i + 1]] - va;
+                hTe2[i] = hVerts[hTris[3 * i + 2]] - va;
+            }
+            var hBvh = new TriangleBvh(hTa, hTe1, hTe2);
+            Matrix4x4 hToOther = float4x4.TRS(new float3(0.8f, 0.2f, 0f), quaternion.EulerXYZ(0.1f, 0.2f, 0.05f), new float3(1f));
+            var hBounds = new Bounds(Vector3.zero, new Vector3(2.5f, 4.1f, 2.5f));
+            var hContactBuf = new int[hTriCount];
+            var hDryBuf = new int[hTriCount];
+
+            Measure("Hydro_ComputeContacts_512x512", 2, 10, () =>
+            {
+                hBvh.ComputeContacts(hVerts, hTris, hTriCount, hToOther, hBounds, 0.02f, 0.02f,
+                                     hContactBuf, out int cc, hDryBuf, out int dc);
+                sink += cc + dc;
+            });
+
+            var hWorldVerts = new Vector3[hVerts.Length];
+            var hDepths = new float[hVerts.Length];
+            var hHsF = new Vector3[hTriCount * 2];
+            var hHsT = new Vector3[hTriCount * 2];
+            var hHsP = new Vector3[hTriCount * 2];
+            var hHsPr = new float[hTriCount * 2];
+            var hPolyV = new Vector3[hTriCount * 4];
+            var hPolyC = new int[hTriCount];
+            var hPolyN = new Vector3[hTriCount];
+            var hPolyT = new int[hTriCount];
+            float4x4 hL2w = float4x4.TRS(new float3(0f, -0.3f, 0f), quaternion.EulerXYZ(0.08f, 0.12f, -0.05f), new float3(1f));
+
+            Measure("Hydro_GatherClip_512Tris_x100", 2, 10, () =>
+            {
+                double acc = 0;
+                unsafe
+                {
+                    fixed (Vector3* lvPtr = hVerts)
+                    fixed (Vector3* wvPtr = hWorldVerts)
+                    fixed (float* dPtr = hDepths)
+                    fixed (int* tPtr = hTris)
+                    fixed (Vector3* fPtr = hHsF)
+                    fixed (Vector3* tqPtr = hHsT)
+                    fixed (Vector3* pPtr = hHsP)
+                    fixed (float* prPtr = hHsPr)
+                    fixed (Vector3* pvPtr = hPolyV)
+                    fixed (int* pcPtr = hPolyC)
+                    fixed (Vector3* pnPtr = hPolyN)
+                    fixed (int* ptPtr = hPolyT)
+                    {
+                        for (int tick = 0; tick < 100; tick++)
+                        {
+                            HydroBurstKernels.TransformAndComputeDepths(
+                                (float3*)lvPtr, (float3*)wvPtr, dPtr, hVerts.Length,
+                                ref hL2w, float3.zero, new float3(0f, 1f, 0f), 0.8,
+                                out _, out _, out _);
+                            HydroGatherOut gOut = default;
+                            HydroBurstKernels.ClipAndIntegrateHydrostatics(
+                                (float3*)wvPtr, dPtr, tPtr, hTriCount, hTriCount,
+                                float3.zero, new float3(0f, 1f, 0f), 10000f, 0f, 0.1f,
+                                true, false, false, 1, null, null, null,
+                                (float3*)fPtr, (float3*)tqPtr, (float3*)pPtr, prPtr, 0,
+                                (float3*)pvPtr, pcPtr, (float3*)pnPtr, ptPtr, null, null, ref gOut);
+                            acc += gOut.HsForceSum.y;
+                        }
+                    }
+                }
+                sink += acc;
+            });
+
+            var hSummaries = new HydroStripSummary[32];
+            for (int k = 0; k < 32; k++)
+                hSummaries[k] = new HydroStripSummary { Sec = 0.8f, WakeDepth = -1f, TransomScale = 0.7f, RunEnd = 4, Separated = 0 };
+            Measure("Hydro_SumFans_1000Fans_x100", 2, 10, () =>
+            {
+                double acc = 0;
+                int fanCount = Math.Min(1000, hHsF.Length);
+                unsafe
+                {
+                    fixed (Vector3* fPtr = hHsF)
+                    fixed (Vector3* tqPtr = hHsT)
+                    fixed (Vector3* pPtr = hHsP)
+                    fixed (float* prPtr = hHsPr)
+                    fixed (HydroStripSummary* sPtr = hSummaries)
+                    {
+                        for (int tick = 0; tick < 100; tick++)
+                        {
+                            HydroBurstKernels.SumHydrostaticFans(
+                                (float3*)fPtr, (float3*)tqPtr, (float3*)pPtr, prPtr, fanCount,
+                                sPtr, 32, float3.zero, new float3(1f, 0f, 0f), new float3(0f, 1f, 0f),
+                                float3.zero, float3.zero, 0.8f, -2f, 0.25f, 0.4, 0.5, 250.0, true, 0.5,
+                                out float3 fOut, out _);
+                            acc += fOut.y;
+                        }
+                    }
+                }
+                sink += acc;
+            });
 
             Assert.False(double.IsNaN(sink) || double.IsInfinity(sink));
         }

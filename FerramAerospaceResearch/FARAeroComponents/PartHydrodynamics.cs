@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using FerramAerospaceResearch.FARPartGeometry;
+using FerramAerospaceResearch.Geometry.Hydro;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace FerramAerospaceResearch.FARAeroComponents
@@ -504,8 +506,6 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // ((pi/2 - 1) times its depth): its faces facing down past FaceThreshold, cut to that band (world vertices, counts)
         internal readonly StepBuffer<Vector3> RimVerts = new StepBuffer<Vector3>();
         internal readonly StepBuffer<int> RimCounts = new StepBuffer<int>();
-        private readonly float[] rimX = new float[8], rimY = new float[8], rimZ = new float[8], rimD = new float[8],
-                                 rimX2 = new float[12], rimY2 = new float[12], rimZ2 = new float[12], rimD2 = new float[12];
         // the lee cache: per (triangle, strip), the flow's direction (part space) it was cast for, the refresh period it
         // was cast in, and whether the face was in the lee then
         private readonly Dictionary<int, (Vector3 dir, int period, bool lee)> leeCache = new Dictionary<int, (Vector3, int, bool)>();
@@ -516,7 +516,6 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // (each hydrostatic piece's mean pressure, Pa: the step's suction takes off at most this)
         internal readonly StepBuffer<float> HsPressures = new StepBuffer<float>();
         internal Vector3 HsForceSum, HsTorqueSum;   // (their sums, in their order)
-        private readonly float[] clipX = new float[8], clipY = new float[8], clipZ = new float[8], clipD = new float[8];   // (Gather's wet piece: its vertices and depths)
         internal double Gravity;
         internal Vector3 Origin;
         internal float OriginDepth;   // Origin's depth below the water (m)
@@ -567,6 +566,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // turbofan's 2 - 3 m2 at 60 m/s is several MN, more than any mount holds (FARAeroPartModule.WaterBreakLimit)
         public static double IntakeOpenShare = 0.6;
 
+        // Cached per-part air-breathing intake geometry (recomputed only when meshVersion changes).
+        private int intakeMeshVersion = -1;
+        private bool hasAirIntake;
+        private Vector3 intakeEk, intakeE1, intakeE2, intakeLocalCentre;
+
         /// <summary>
         /// Its intake, if it is an air-breathing engine: its open area (m2), its centre (world) and the way it faces
         /// (world, against the exhaust).
@@ -577,33 +581,50 @@ namespace FerramAerospaceResearch.FARAeroComponents
             area = 0;
             if (IntakeOpenShare <= 0 || localBounds.size.sqrMagnitude <= 0)
                 return false;
-            Vector3 exhaust = Vector3.zero;
-            bool air = false;
-            foreach (PartModule m in part.Modules)
-                if (m is ModuleEngines e)
+
+            if (intakeMeshVersion != meshVersion)
+            {
+                intakeMeshVersion = meshVersion;
+                hasAirIntake = false;
+                Vector3 exhaust = Vector3.zero;
+                bool air = false;
+                foreach (PartModule m in part.Modules)
+                    if (m is ModuleEngines e)
+                    {
+                        if (e.propellants != null)
+                            foreach (Propellant p in e.propellants)
+                                air |= p != null && p.name != null && p.name.Contains("Intake");
+                        if (e.thrustTransforms != null)
+                            foreach (Transform t in e.thrustTransforms)
+                                if (t != null)
+                                    exhaust += t.forward;
+                    }
+                if (air && exhaust.sqrMagnitude >= 1e-6f)
                 {
-                    if (e.propellants != null)
-                        foreach (Propellant p in e.propellants)
-                            air |= p != null && p.name != null && p.name.Contains("Intake");
-                    if (e.thrustTransforms != null)
-                        foreach (Transform t in e.thrustTransforms)
-                            if (t != null)
-                                exhaust += t.forward;
+                    Transform pt0 = part.partTransform;
+                    Vector3 ax = pt0.InverseTransformDirection(exhaust.normalized);
+                    float axX = Math.Abs(ax.x), axY = Math.Abs(ax.y), axZ = Math.Abs(ax.z);
+                    int k = axX >= axY && axX >= axZ ? 0 : axY >= axZ ? 1 : 2;
+                    Vector3 size = localBounds.size, ek = Vector3.zero, e1 = Vector3.zero, e2 = Vector3.zero;
+                    ek[k] = ax[k] >= 0 ? 1 : -1;
+                    e1[(k + 1) % 3] = size[(k + 1) % 3];
+                    e2[(k + 2) % 3] = size[(k + 2) % 3];
+                    intakeEk = ek;
+                    intakeE1 = e1;
+                    intakeE2 = e2;
+                    intakeLocalCentre = localBounds.center - ek * (size[k] / 2);
+                    hasAirIntake = true;
                 }
-            if (!air || exhaust.sqrMagnitude < 1e-6f)
+            }
+
+            if (!hasAirIntake)
                 return false;
+
             Transform pt = part.partTransform;
-            Vector3 ax = pt.InverseTransformDirection(exhaust.normalized);
-            float axX = Math.Abs(ax.x), axY = Math.Abs(ax.y), axZ = Math.Abs(ax.z);
-            int k = axX >= axY && axX >= axZ ? 0 : axY >= axZ ? 1 : 2;
-            Vector3 size = localBounds.size, ek = Vector3.zero, e1 = Vector3.zero, e2 = Vector3.zero;
-            ek[k] = ax[k] >= 0 ? 1 : -1;
-            e1[(k + 1) % 3] = size[(k + 1) % 3];
-            e2[(k + 2) % 3] = size[(k + 2) % 3];
-            double d = Math.Min(pt.TransformVector(e1).magnitude, pt.TransformVector(e2).magnitude);
+            double d = Math.Min(pt.TransformVector(intakeE1).magnitude, pt.TransformVector(intakeE2).magnitude);
             area = IntakeOpenShare * Math.PI / 4 * d * d;
-            facing = -pt.TransformDirection(ek).normalized;
-            centre = pt.TransformPoint(localBounds.center - ek * (size[k] / 2));
+            facing = -pt.TransformDirection(intakeEk).normalized;
+            centre = pt.TransformPoint(intakeLocalCentre);
             return area > 0;
         }
 
@@ -2528,6 +2549,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return body != null && body.ocean && EnsureMesh();
         }
 
+        [ThreadStatic] private static int[] tlsContactBuf, tlsDryBuf;
+
         // the triangles of this part whose outside lies in the other part (they meet there), computed once per pair:
         // the parts are joined, so they keep their places
         private (int[] tris, int[] dry) ContactsWith(PartHydrodynamics other)
@@ -2543,65 +2566,37 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 ob.Expand(2 * ContactProbe);
                 if (ob.Intersects(GeometryMesh.TransformBounds(localBounds, toOther)))
                 {
-                    var list = new List<int>();
-                    var dryList = new List<int>();
-                    for (int i = 0; i + 2 < tris.Length; i += 3)
+                    int triCount = tris.Length / 3;
+                    if (triCount > 0)
                     {
-                        Vector3 a = localVerts[tris[i]], b = localVerts[tris[i + 1]], cc = localVerts[tris[i + 2]];
-                        Vector3 n = Vector3.Cross(b - a, cc - a);
-                        if (n.sqrMagnitude < 1e-12f)
+                        int[] cBuf = tlsContactBuf;
+                        if (cBuf == null || cBuf.Length < triCount)
+                            tlsContactBuf = cBuf = new int[Math.Max(triCount, 256)];
+                        int[] dBuf = tlsDryBuf;
+                        if (dBuf == null || dBuf.Length < triCount)
+                            tlsDryBuf = dBuf = new int[Math.Max(triCount, 256)];
+
+                        other.OwnBvh().ComputeContacts(
+                            localVerts, tris, triCount, toOther, ob, ContactProbe, ContactTouch,
+                            cBuf, out int cCount, dBuf, out int dCount);
+
+                        if (cCount > 0)
                         {
-                            dryList.Add(i / 3);     // (no area, no pressure: it does not keep a sealed part wet)
-                            continue;
+                            found = new int[cCount];
+                            Array.Copy(cBuf, found, cCount);
                         }
-                        Vector3 mid = (a + b + cc) / 3;
-                        Vector3 q = toOther.MultiplyPoint3x4(mid + n.normalized * ContactProbe);
-                        if (!ob.Contains(q) || !other.Inside(q))
-                            continue;
-                        list.Add(i / 3);
-                        if (!other.FacesAgainst(toOther.MultiplyPoint3x4(mid), toOther.MultiplyVector(n).normalized))
-                            dryList.Add(i / 3);
+                        if (dCount > 0)
+                        {
+                            dry = new int[dCount];
+                            Array.Copy(dBuf, dry, dCount);
+                        }
                     }
-                    if (list.Count > 0)
-                        found = list.ToArray();
-                    if (dryList.Count > 0)
-                        dry = dryList.ToArray();
                 }
             }
             contacts[other] = (meshVersion, other.meshVersion, found, dry);
             ProfileContactPairs++;
             ProfileContactTicks += Stopwatch.GetTimestamp() - t0;
             return (found, dry);
-        }
-
-        // a face of this mesh against a point q (part space) of another's face with normal n: facing it (normals
-        // opposed) and crossing the line through q along n within ContactTouch of it
-        private bool FacesAgainst(Vector3 q, Vector3 n)
-        {
-            for (int i = 0; i + 2 < tris.Length; i += 3)
-            {
-                Vector3 a = localVerts[tris[i]], e1 = localVerts[tris[i + 1]] - a, e2 = localVerts[tris[i + 2]] - a;
-                Vector3 fn = Vector3.Cross(e1, e2);
-                if (Vector3.Dot(fn, n) > -0.5f * fn.magnitude)
-                    continue;
-                if (TriangleBvh.Ray(q, n, a, e1, e2, out float d) && Math.Abs(d) < ContactTouch)
-                    return true;
-            }
-            return false;
-        }
-
-        // a point in part space inside the closed mesh: a ray's crossings are odd
-        private bool Inside(Vector3 q)
-        {
-            var dir = new Vector3(0.3713907f, 0.5570860f, 0.7427813f);
-            int crossings = 0;
-            for (int i = 0; i + 2 < tris.Length; i += 3)
-            {
-                Vector3 a = localVerts[tris[i]], e1 = localVerts[tris[i + 1]] - a, e2 = localVerts[tris[i + 2]] - a;
-                if (TriangleBvh.Ray(q, dir, a, e1, e2, out float d) && d > 0)
-                    crossings++;
-            }
-            return (crossings & 1) == 1;
         }
 
         /// <summary>
@@ -2628,24 +2623,24 @@ namespace FerramAerospaceResearch.FARAeroComponents
             OriginDepth = (float)depth0;
 
             Matrix4x4 l2w = tf.localToWorldMatrix;
-            bool any = false;
-            float top = float.MaxValue, bottom = float.MinValue;
-            // (l2w's MultiplyPoint3x4 and the depth, in plain floats)
-            float m00 = l2w.m00, m01 = l2w.m01, m02 = l2w.m02, m03 = l2w.m03, m10 = l2w.m10, m11 = l2w.m11, m12 = l2w.m12, m13 = l2w.m13,
-                  m20 = l2w.m20, m21 = l2w.m21, m22 = l2w.m22, m23 = l2w.m23;
-            float vux = up.x, vuy = up.y, vuz = up.z, v0x = p0.x, v0y = p0.y, v0z = p0.z;
-            for (int i = 0; i < localVerts.Length; i++)
+            bool any;
+            float top, bottom;
+            float4x4 l2wMat = new float4x4(
+                new float4(l2w.m00, l2w.m10, l2w.m20, l2w.m30),
+                new float4(l2w.m01, l2w.m11, l2w.m21, l2w.m31),
+                new float4(l2w.m02, l2w.m12, l2w.m22, l2w.m32),
+                new float4(l2w.m03, l2w.m13, l2w.m23, l2w.m33));
+            unsafe
             {
-                Vector3 lv = localVerts[i];
-                float wx = m00 * lv.x + m01 * lv.y + m02 * lv.z + m03;
-                float wy = m10 * lv.x + m11 * lv.y + m12 * lv.z + m13;
-                float wz = m20 * lv.x + m21 * lv.y + m22 * lv.z + m23;
-                worldVerts[i] = new Vector3(wx, wy, wz);
-                float d = (float)(depth0 - ((wx - v0x) * vux + (wy - v0y) * vuy + (wz - v0z) * vuz));
-                depths[i] = d;
-                any |= d > 0;
-                top = Math.Min(top, d);
-                bottom = Math.Max(bottom, d);
+                fixed (Vector3* lvPtr = localVerts)
+                fixed (Vector3* wvPtr = worldVerts)
+                fixed (float* dPtr = depths)
+                {
+                    HydroBurstKernels.TransformAndComputeDepths(
+                        (float3*)lvPtr, (float3*)wvPtr, dPtr, localVerts.Length,
+                        ref l2wMat, new float3(p0.x, p0.y, p0.z), new float3(up.x, up.y, up.z), depth0,
+                        out top, out bottom, out any);
+                }
             }
             long lap = Lap(SecGatherVerts, t0);
             // the part's buoyancy, whether its mesh finds water or not (KSP may have the part under where its mesh is
@@ -2749,194 +2744,75 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
             // (the band above the water a planing bottom's piled-up water can reach: PartHydrodynamics.PileUpWetting)
             float rimBand = PartHydrodynamics.PileUpWetting > 0 && !Foil ? (float)((Math.PI / 2 - 1) * Math.Max(0, bottom)) : 0;
-            // (in plain floats: Mono calls each Vector3 operator)
-            float comx = com.x, comy = com.y, comz = com.z, upx = up.x, upy = up.y, upz = up.z;
-            float[] gx = clipX, gy = clipY, gz = clipZ, gd = clipD;
-            // (the pieces written into their buffers' arrays in place, the counts set after)
             bool pressure = OwnsBuoyancy && !sealedIn, foil = Foil;
-            Vector3[] hsF = HsForces.Items, hsT = HsTorques.Items, hsP = HsPoints.Items, pNormal = PolyNormals.Items;
-            float[] hsPr = HsPressures.Items;
-            int[] pCount = PolyCounts.Items, pTri = PolyTris.Items;
-            int hsN = HsForces.Count, hsRoom = Math.Min(Math.Min(hsF.Length, hsT.Length), Math.Min(hsP.Length, hsPr.Length));
-            int polyN = PolyCounts.Count, polyRoom = Math.Min(pCount.Length, Math.Min(pNormal.Length, pTri.Length));
-            for (int i = 0; i + 2 < tris.Length; i += 3)
+            int triCount = tris.Length / 3;
+            int hsStart = HsForces.Count;
+
+            // Pre-ensure worst-case capacities so Burst writes directly into StepBuffer backing arrays without resizing.
+            Vector3[] hsF = pressure ? HsForces.Room(hsStart, triCount * 2) : HsForces.Items;
+            Vector3[] hsT = pressure ? HsTorques.Room(hsStart, triCount * 2) : HsTorques.Items;
+            Vector3[] hsP = pressure ? HsPoints.Room(hsStart, triCount * 2) : HsPoints.Items;
+            float[] hsPr = pressure ? HsPressures.Room(hsStart, triCount * 2) : HsPressures.Items;
+
+            Vector3[] pVerts = !foil ? PolyVerts.Room(0, triCount * 4) : PolyVerts.Items;
+            int[] pCount = !foil ? PolyCounts.Room(0, triCount) : PolyCounts.Items;
+            Vector3[] pNormal = !foil ? PolyNormals.Room(0, triCount) : PolyNormals.Items;
+            int[] pTri = !foil ? PolyTris.Room(0, triCount) : PolyTris.Items;
+
+            bool needRim = rimBand > 0f && !foil;
+            Vector3[] rVerts = needRim ? RimVerts.Room(0, triCount * 5) : null;
+            int[] rCounts = needRim ? RimCounts.Room(0, triCount) : null;
+
+            var gatherOut = new HydroGatherOut
             {
-                int a = tris[i], b = tris[i + 1], c = tris[i + 2];
-                float da = depths[a], db = depths[b], dc = depths[c];
-                if (rimBand > 0 && (da <= 0 || db <= 0 || dc <= 0) && (da > -rimBand || db > -rimBand || dc > -rimBand) &&
-                    i / 3 < capStart && !(shadow != null && shadow[i / 3]) && !(anyContact && contactStamp[i / 3] == stamp) &&
-                    !(dryF != null && dryF[i / 3] >= 0.5f))
-                    AddRim(worldVerts[a], da, worldVerts[b], db, worldVerts[c], dc, up, rimBand);
-                if (da <= 0 && db <= 0 && dc <= 0)
-                    continue;
-                ProfileTrianglesTested++;
-                Vector3 va = worldVerts[a], vb = worldVerts[b], vc = worldVerts[c];
-                float e1x = vb.x - va.x, e1y = vb.y - va.y, e1z = vb.z - va.z, e2x = vc.x - va.x, e2y = vc.y - va.y, e2z = vc.z - va.z;
-                float nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
-                float n2 = nx * nx + ny * ny + nz * nz;
-                if (n2 < 1e-12f)
-                    continue;
-                float nm = Mathf.Sqrt(n2);
-                nx /= nm;
-                ny /= nm;
-                nz /= nm;
-                // (the part under the water, Sutherland-Hodgman against depth > 0: each vertex's depth with it, a
-                // crossing's the surface's)
-                int m = 0;
-                ClipEdge(in va, da, in vb, db, gx, gy, gz, gd, ref m);
-                ClipEdge(in vb, db, in vc, dc, gx, gy, gz, gd, ref m);
-                ClipEdge(in vc, dc, in va, da, gx, gy, gz, gd, ref m);
-                if (m < 3)
-                    continue;
-                // (a part sealed inside others is dry: no pressure)
-                // (a sealed face looking into another wet part keeps its pressure: the other's face against it
-                // cancels it, and each part's buoyancy stays its own, so no part feels the water's level push; only a
-                // face sealed in over air, a void the parts close in, loses it)
-                if (pressure)
+                HsForceSum = new float3(HsForceSum.x, HsForceSum.y, HsForceSum.z),
+                HsTorqueSum = new float3(HsTorqueSum.x, HsTorqueSum.y, HsTorqueSum.z)
+            };
+
+            unsafe
+            {
+                fixed (Vector3* wvPtr = worldVerts)
+                fixed (float* dPtr = depths)
+                fixed (int* tPtr = tris)
+                fixed (int* cStampPtr = contactStamp)
+                fixed (bool* shPtr = shadow)
+                fixed (float* dryPtr = dryF)
+                fixed (Vector3* hsFPtr = hsF)
+                fixed (Vector3* hsTPtr = hsT)
+                fixed (Vector3* hsPPtr = hsP)
+                fixed (float* hsPrPtr = hsPr)
+                fixed (Vector3* pvPtr = pVerts)
+                fixed (int* pcPtr = pCount)
+                fixed (Vector3* pnPtr = pNormal)
+                fixed (int* ptPtr = pTri)
+                fixed (Vector3* rvPtr = rVerts)
+                fixed (int* rcPtr = rCounts)
                 {
-                    if (hsN + m - 2 > hsRoom)
-                    {
-                        hsF = HsForces.Room(hsN, m - 2);
-                        hsT = HsTorques.Room(hsN, m - 2);
-                        hsP = HsPoints.Room(hsN, m - 2);
-                        hsPr = HsPressures.Room(hsN, m - 2);
-                        hsRoom = Math.Min(Math.Min(hsF.Length, hsT.Length), Math.Min(hsP.Length, hsPr.Length));
-                    }
-                    // hydrostatic pressure rho g depth on the wet piece, integrated exactly: linear over each fan
-                    // triangle, so its force is A mean(p) and its first moment A/12 (sum p_i r_i + sum p_i sum r_i)
-                    // (the centroid would put a long, sloping piece's force too far up it); on a closed surface it
-                    // sums to the displaced water's weight at the center of buoyancy.
-                    // A dry face (out of the sea's reach) loses only its pressure's vertical part: a hollow's dry faces
-                    // under the level, capped there, close a surface whose pressure is straight up, so dry faces take
-                    // away buoyancy, never push sideways. The rays may find only some of a hollow's faces dry (a
-                    // cockpit's or a docking port's recess), and their whole pressure taken away pushed a floating
-                    // wreck sideways (up to a kN on a 2.5 t piece: drifting and turning on still water). Partly dry (the
-                    // level between its step's dry and wet, DryWeights), that share of it; flow on it while it's mostly wet
-                    float dryness = dryF != null && !(anyContact && contactStamp[i / 3] == stamp) ? dryF[i / 3] : 0;
-                    float pnx = nx, pny = ny, pnz = nz;
-                    if (dryness > 0)
-                    {
-                        float nu = (nx * upx + ny * upy + nz * upz) * dryness;
-                        pnx = nx - upx * nu;
-                        pny = ny - upy * nu;
-                        pnz = nz - upz * nu;
-                    }
-                    // (each vertex's depth as the clip had it: a corner's its own, a crossing's the surface's)
-                    float ox = gx[0], oy = gy[0], oz = gz[0], po = gd[0];
-                    float rox = ox - comx, roy = oy - comy, roz = oz - comz;
-                    for (int j = 1; j + 1 < m; j++)
-                    {
-                        float q1x = gx[j], q1y = gy[j], q1z = gz[j], q2x = gx[j + 1], q2y = gy[j + 1], q2z = gz[j + 1];
-                        float ax = q1x - ox, ay = q1y - oy, az = q1z - oz, bx = q2x - ox, by = q2y - oy, bz = q2z - oz;
-                        float ta = 0.5f * ((ay * bz - az * by) * nx + (az * bx - ax * bz) * ny + (ax * by - ay * bx) * nz);
-                        if (ta <= 0)
-                            continue;
-                        float p1 = gd[j], p2 = gd[j + 1];
-                        float ps = po + p1 + p2;
-                        if (ps <= 0)
-                            continue;
-                        float r1x = q1x - comx, r1y = q1y - comy, r1z = q1z - comz, r2x = q2x - comx, r2y = q2y - comy, r2z = q2z - comz;
-                        // (the integral of depth * r, times scale)
-                        float mk = ta / 12f * scale;
-                        float msx = (po * rox + p1 * r1x + p2 * r2x + ps * (rox + r1x + r2x)) * mk;
-                        float msy = (po * roy + p1 * r1y + p2 * r2y + ps * (roy + r1y + r2y)) * mk;
-                        float msz = (po * roz + p1 * r1z + p2 * r2z + ps * (roz + r1z + r2z)) * mk;
-                        float fs = scale * ta * ps / 3f;
-                        ref Vector3 hf = ref hsF[hsN];
-                        hf.x = -pnx * fs;
-                        hf.y = -pny * fs;
-                        hf.z = -pnz * fs;
-                        // (the moment's cross the force's direction, -pn)
-                        ref Vector3 ht = ref hsT[hsN];
-                        ht.x = -(msy * pnz - msz * pny);
-                        ht.y = -(msz * pnx - msx * pnz);
-                        ht.z = -(msx * pny - msy * pnx);
-                        HsForceSum.x += hf.x;
-                        HsForceSum.y += hf.y;
-                        HsForceSum.z += hf.z;
-                        HsTorqueSum.x += ht.x;
-                        HsTorqueSum.y += ht.y;
-                        HsTorqueSum.z += ht.z;
-                        ref Vector3 hp = ref hsP[hsN];
-                        hp.x = (ox + q1x + q2x) / 3f;
-                        hp.y = (oy + q1y + q2y) / 3f;
-                        hp.z = (oz + q1z + q2z) / 3f;
-                        hsPr[hsN++] = scale * ps / 3f;
-                    }
+                    HydroBurstKernels.ClipAndIntegrateHydrostatics(
+                        (float3*)wvPtr, dPtr, tPtr, triCount, capStart,
+                        new float3(com.x, com.y, com.z), new float3(up.x, up.y, up.z),
+                        scale, rimBand, (float)PartHydrodynamics.FaceThreshold,
+                        pressure, foil, anyContact, stamp,
+                        cStampPtr, (byte*)shPtr, dryPtr,
+                        (float3*)hsFPtr, (float3*)hsTPtr, (float3*)hsPPtr, hsPrPtr, hsStart,
+                        (float3*)pvPtr, pcPtr, (float3*)pnPtr, ptPtr,
+                        (float3*)rvPtr, rcPtr,
+                        ref gatherOut);
                 }
-                if (foil || i / 3 >= capStart || anyContact && contactStamp[i / 3] == stamp || shadow != null && shadow[i / 3] ||
-                    dryF != null && dryF[i / 3] >= 0.5f)
-                    continue;
-                for (int j = 0; j < m; j++)
-                    PolyVerts.Add(new Vector3(gx[j], gy[j], gz[j]));
-                if (polyN == polyRoom)
-                {
-                    pCount = PolyCounts.Room(polyN, 1);
-                    pNormal = PolyNormals.Room(polyN, 1);
-                    pTri = PolyTris.Room(polyN, 1);
-                    polyRoom = Math.Min(pCount.Length, Math.Min(pNormal.Length, pTri.Length));
-                }
-                pCount[polyN] = m;
-                ref Vector3 pn = ref pNormal[polyN];
-                pn.x = nx;
-                pn.y = ny;
-                pn.z = nz;
-                pTri[polyN++] = i / 3;
             }
-            HsForces.Count = HsTorques.Count = HsPoints.Count = HsPressures.Count = hsN;
-            PolyCounts.Count = PolyNormals.Count = PolyTris.Count = polyN;
-            ProfilePolygons += polyN;
+
+            HsForceSum = new Vector3(gatherOut.HsForceSum.x, gatherOut.HsForceSum.y, gatherOut.HsForceSum.z);
+            HsTorqueSum = new Vector3(gatherOut.HsTorqueSum.x, gatherOut.HsTorqueSum.y, gatherOut.HsTorqueSum.z);
+            HsForces.Count = HsTorques.Count = HsPoints.Count = HsPressures.Count = gatherOut.HsCount;
+            PolyVerts.Count = gatherOut.PolyVertCount;
+            PolyCounts.Count = PolyNormals.Count = PolyTris.Count = gatherOut.PolyCount;
+            RimVerts.Count = gatherOut.RimVertCount;
+            RimCounts.Count = gatherOut.RimCount;
+            ProfileTrianglesTested += gatherOut.TrianglesTested;
+            ProfilePolygons += gatherOut.PolyCount;
             Lap(SecGatherClip, lap);
             ProfileGatherTicks += Stopwatch.GetTimestamp() - t0;
-            return polyN > 0 || hsN > 0;
-        }
-
-        // a triangle's piece in the band above the water (heights 0 to band), if it faces down past FaceThreshold
-        private void AddRim(Vector3 va, float da, Vector3 vb, float db, Vector3 vc, float dc, Vector3 up, float band)
-        {
-            Vector3 n = Vector3.Cross(vb - va, vc - va);
-            float nm = n.magnitude;
-            if (nm < 1e-9f || -Vector3.Dot(n, up) / nm <= PartHydrodynamics.FaceThreshold)
-                return;
-            // (above the water: height -depth > 0; then under the band's top: band - height > 0)
-            int m = 0;
-            ClipEdge(va, -da, vb, -db, rimX, rimY, rimZ, rimD, ref m);
-            ClipEdge(vb, -db, vc, -dc, rimX, rimY, rimZ, rimD, ref m);
-            ClipEdge(vc, -dc, va, -da, rimX, rimY, rimZ, rimD, ref m);
-            if (m < 3)
-                return;
-            int m2 = 0;
-            for (int j = 0; j < m; j++)
-            {
-                int j1 = j + 1 < m ? j + 1 : 0;
-                ClipEdge(new Vector3(rimX[j], rimY[j], rimZ[j]), band - rimD[j], new Vector3(rimX[j1], rimY[j1], rimZ[j1]), band - rimD[j1],
-                         rimX2, rimY2, rimZ2, rimD2, ref m2);
-            }
-            if (m2 < 3)
-                return;
-            for (int j = 0; j < m2; j++)
-                RimVerts.Add(new Vector3(rimX2[j], rimY2[j], rimZ2[j]));
-            RimCounts.Add(m2);
-        }
-
-        // Sutherland-Hodgman against depth > 0, an edge: emits its start vertex if under, and the crossing (at depth 0)
-        private static void ClipEdge(in Vector3 p, float dp, in Vector3 q, float dq, float[] x, float[] y, float[] z, float[] d, ref int m)
-        {
-            if (dp > 0)
-            {
-                x[m] = p.x;
-                y[m] = p.y;
-                z[m] = p.z;
-                d[m++] = dp;
-            }
-            if (dp > 0 != dq > 0)
-            {
-                float t = dp / (dp - dq);
-                x[m] = p.x + (q.x - p.x) * t;
-                y[m] = p.y + (q.y - p.y) * t;
-                z[m] = p.z + (q.z - p.z) * t;
-                d[m++] = 0;
-            }
+            return gatherOut.PolyCount > 0 || gatherOut.HsCount > 0;
         }
     }
 
@@ -3018,6 +2894,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
         private Strip[][] Mirrored => mirrored ??= new[] { tops, ports, stbds };
         // each strip's section: its shallowest and deepest wet point (m below the water), and at the surface (1) or under it (0)
         private readonly float[] secTop = new float[PartHydrodynamics.MaxStrips], secBottom = new float[PartHydrodynamics.MaxStrips];
+        private readonly HydroStripSummary[] hsStripSummaries = new HydroStripSummary[PartHydrodynamics.MaxStrips];
         // (radiation damping: each strip's bottom's lateral extent, its planform and its planform-weighted vertical speed)
         private readonly float[] radLo = new float[PartHydrodynamics.MaxStrips], radHi = new float[PartHydrodynamics.MaxStrips];
         private readonly double[] radArea = new double[PartHydrodynamics.MaxStrips], radW = new double[PartHydrodynamics.MaxStrips];
@@ -4375,6 +4252,29 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     double x = Math.Max(0, Math.Min(1, (fn - PartHydrodynamics.TransomClearFn) / Math.Max(1e-3, PartHydrodynamics.TransomClearFn)));
                     cleared[e] = x * x * (3 - 2 * x);
                 }
+            bool needHsFanPass = take != 0 || vented != 0 || stepSuction != 0 || transomOn;
+            double invTransomLen = transomOn ? 1.0 / transomLen : 0.0;
+            if (needHsFanPass)
+            {
+                for (int k = 0; k < nStrips; k++)
+                {
+                    ref Strip sk = ref strips[k];
+                    float transomScale = 0f;
+                    if (transomOn && sk.RunEnd >= 0)
+                    {
+                        double open = (sk.RunEnd <= aftWet ? 1.0 : vented) * cleared[sk.RunEnd];
+                        transomScale = (float)(sec[k] * wPlan * open);
+                    }
+                    hsStripSummaries[k] = new HydroStripSummary
+                    {
+                        Sec = (float)sec[k],
+                        WakeDepth = (float)sk.WakeDepth,
+                        TransomScale = transomScale,
+                        RunEnd = sk.RunEnd,
+                        Separated = sk.Separated ? (byte)1 : (byte)0
+                    };
+                }
+            }
             for (int pi = 0; pi < parts.Count; pi++)
             {
                 PartHydrodynamics hd = parts[pi];
@@ -4388,74 +4288,37 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     // (the point the torques were gathered about)
                     Vector3 hsCom = hd.part.rb.worldCenterOfMass;
                     // (none taken: all of it, as Gather summed it)
-                    if (take == 0 && vented == 0 && stepSuction == 0 && !transomOn)
+                    if (!needHsFanPass)
                     {
                         hsForce = hd.HsForceSum;
                         hsTorque = hd.HsTorqueSum;
                     }
-                    else
+                    else if (hd.HsForces.Count > 0)
                     {
-                        // (in plain floats, as the pieces: Mono calls each Vector3 operator)
                         Vector3[] hsF = hd.HsForces.Items, hsT = hd.HsTorques.Items, hsP = hd.HsPoints.Items;
                         float[] hsPr = hd.HsPressures.Items;
                         Vector3 hdOrigin = hd.Origin;
-                        float originDepth = hd.OriginDepth, hox = hdOrigin.x, hoy = hdOrigin.y, hoz = hdOrigin.z;
-                        float hcx = hsCom.x, hcy = hsCom.y, hcz = hsCom.z;
-                        float sfx = 0, sfy = 0, sfz = 0, stx = 0, sty = 0, stz = 0;
-                        for (int i = 0, nHs = hd.HsForces.Count; i < nHs; i++)
+                        float3 fOut, tOut;
+                        unsafe
                         {
-                            float px = hsP[i].x, py = hsP[i].y, pz = hsP[i].z;
-                            float along = (px - p0x) * xHx + (py - p0y) * xHy + (pz - p0z) * xHz;
-                            int k = (int)((along - xMin) / dx);
-                            k = k < 0 ? 0 : k > nStrips - 1 ? nStrips - 1 : k;
-                            ref Strip sk = ref strips[k];
-                            // in a wake (behind a run), the share of the pressure the hollow above its surface takes, as the step
-                            // ventilates: all of it above the surface, the wake's depth's share of it below
-                            float wake = 0;
-                            if (sk.WakeDepth >= 0)
+                            fixed (Vector3* hsFPtr = hsF)
+                            fixed (Vector3* hsTPtr = hsT)
+                            fixed (Vector3* hsPPtr = hsP)
+                            fixed (float* hsPrPtr = hsPr)
+                            fixed (HydroStripSummary* stPtr = hsStripSummaries)
                             {
-                                float depth = originDepth - ((px - hox) * uHx + (py - hoy) * uHy + (pz - hoz) * uHz);
-                                wake = depth <= sk.WakeDepth ? 1 : sk.WakeDepth / depth;
+                                HydroBurstKernels.SumHydrostaticFans(
+                                    (float3*)hsFPtr, (float3*)hsTPtr, (float3*)hsPPtr, hsPrPtr, hd.HsForces.Count,
+                                    stPtr, nStrips,
+                                    new float3(p0x, p0y, p0z), new float3(xHx, xHy, xHz), new float3(uHx, uHy, uHz),
+                                    new float3(hdOrigin.x, hdOrigin.y, hdOrigin.z), new float3(hsCom.x, hsCom.y, hsCom.z),
+                                    hd.OriginDepth, xMin, dx,
+                                    take, vented, stepSuction, transomOn, invTransomLen,
+                                    out fOut, out tOut);
                             }
-                            else if (sk.Separated)
-                                wake = 1;
-                            float w = (float)((1 - take * sec[k]) * (1 - vented * sec[k] * wake));
-                            // (behind a step, its hollow and the afterbody in its wake: the suction, StepSuction)
-                            if (stepSuction > 0 && (sk.WakeDepth >= 0 || sk.Separated) && hsPr[i] > 0)
-                                w *= (float)(1 - Math.Min(1, stepSuction * sec[k] / hsPr[i]));
-                            float fix = hsF[i].x * w, fiy = hsF[i].y * w, fiz = hsF[i].z * w;
-                            float tix = hsT[i].x * w, tiy = hsT[i].y * w, tiz = hsT[i].z * w;
-                            if (transomOn && sk.RunEnd >= 0)
-                            {
-                                double d = along - (xMin + sk.RunEnd * dx);
-                                double kept = Math.Tanh(Math.Max(0, d) / transomLen);
-                                double open = (sk.RunEnd <= aftWet ? 1 : vented) * cleared[sk.RunEnd];
-                                // (its lift only: the closed hull's pressure along the flow balanced as it was, the resistance
-                                // that leaves already the strips' and waves' (all of it taken, NSS C1 ran 1.3 - 1.4x its tank's
-                                // resistance below 6 m/s, ~50 N of it its transom's lost push, rho g T^2 B / 2))
-                                float lost = (float)((1 - kept) * sec[k] * wPlan * open);
-                                if (lost > 0)
-                                {
-                                    float fu = (fix * uHx + fiy * uHy + fiz * uHz) * lost;
-                                    float ux = uHx * fu, uy = uHy * fu, uz = uHz * fu;
-                                    float rx = px - hcx, ry = py - hcy, rz = pz - hcz;
-                                    fix -= ux;
-                                    fiy -= uy;
-                                    fiz -= uz;
-                                    tix -= ry * uz - rz * uy;
-                                    tiy -= rz * ux - rx * uz;
-                                    tiz -= rx * uy - ry * ux;
-                                }
-                            }
-                            sfx += fix;
-                            sfy += fiy;
-                            sfz += fiz;
-                            stx += tix;
-                            sty += tiy;
-                            stz += tiz;
                         }
-                        hsForce = new Vector3(sfx, sfy, sfz);
-                        hsTorque = new Vector3(stx, sty, stz);
+                        hsForce = new Vector3(fOut.x, fOut.y, fOut.z);
+                        hsTorque = new Vector3(tOut.x, tOut.y, tOut.z);
                     }
                     float keep = (float)(hd.StockBuoyancy >= 0 ? hd.StockBuoyancy : 1);
                     hydrostatic = hsForce * (keep * 0.001f);
@@ -4601,6 +4464,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // The vessel's momentum and angular momentum change by the water's forces alone
         private Rigidbody[] loadRb = new Rigidbody[8];
         private Vector3[] loadF = new Vector3[8], loadT = new Vector3[8];
+        private float[] loadMass = new float[8];
+        private Vector3[] loadCom = new Vector3[8], loadVel = new Vector3[8], loadAngVel = new Vector3[8], loadIt = new Vector3[8];
+        private Vector3[] loadE0 = new Vector3[8], loadE1 = new Vector3[8], loadE2 = new Vector3[8];
         private readonly Dictionary<Rigidbody, int> loadIndex = new Dictionary<Rigidbody, int>();
         private void VesselLoads(Vessel vessel)
         {
@@ -4612,25 +4478,40 @@ namespace FerramAerospaceResearch.FARAeroComponents
             int n = 0;
             double m = 0;
             Vector3d c = Vector3d.zero, vv = Vector3d.zero;
-            foreach (Part p in vessel.parts)
+            List<Part> vParts = vessel.parts;
+            for (int pi = 0; pi < vParts.Count; pi++)
             {
-                Rigidbody rb = p.rb;
+                Rigidbody rb = vParts[pi].rb;
                 if (rb == null || loadIndex.ContainsKey(rb))
                     continue;
                 if (n == loadRb.Length)
                 {
-                    Array.Resize(ref loadRb, 2 * n);
-                    Array.Resize(ref loadF, 2 * n);
-                    Array.Resize(ref loadT, 2 * n);
+                    int cap = 2 * n;
+                    Array.Resize(ref loadRb, cap);
+                    Array.Resize(ref loadF, cap);
+                    Array.Resize(ref loadT, cap);
+                    Array.Resize(ref loadMass, cap);
+                    Array.Resize(ref loadCom, cap);
+                    Array.Resize(ref loadVel, cap);
+                    Array.Resize(ref loadAngVel, cap);
+                    Array.Resize(ref loadIt, cap);
+                    Array.Resize(ref loadE0, cap);
+                    Array.Resize(ref loadE1, cap);
+                    Array.Resize(ref loadE2, cap);
                 }
+                float pm = rb.mass;
+                Vector3 com = rb.worldCenterOfMass;
+                Vector3 vel = rb.velocity;
                 loadIndex[rb] = n;
                 loadRb[n] = rb;
                 loadF[n] = loadT[n] = Vector3.zero;
+                loadMass[n] = pm;
+                loadCom[n] = com;
+                loadVel[n] = vel;
                 n++;
-                float pm = rb.mass;
                 m += pm;
-                c += (Vector3d)rb.worldCenterOfMass * pm;
-                vv += (Vector3d)rb.velocity * pm;
+                c += (Vector3d)com * pm;
+                vv += (Vector3d)vel * pm;
             }
             if (n < 2 || m <= 0)
                 return;
@@ -4639,8 +4520,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
             // what the wet parts were given (kN, kN m about their rigidbody's CoM), by rigidbody; the sum and its moment
             Vector3d f = Vector3d.zero, t = Vector3d.zero;
             if (share > 0)
-                foreach (PartHydrodynamics hd in wet)
+                for (int wi = 0; wi < wet.Count; wi++)
                 {
+                    PartHydrodynamics hd = wet[wi];
                     Rigidbody rb = hd.part.rb;
                     if (rb == null || !loadIndex.TryGetValue(rb, out int i))
                         continue;
@@ -4648,7 +4530,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     loadF[i] += fi;
                     loadT[i] += ti;
                     f += (Vector3d)fi;
-                    t += Vector3d.Cross((Vector3d)rb.worldCenterOfMass - c, (Vector3d)fi) + (Vector3d)ti;
+                    t += Vector3d.Cross((Vector3d)loadCom[i] - c, (Vector3d)fi) + (Vector3d)ti;
                 }
             // the vessel's inertia about c (symmetric) and its angular momentum about it: each part's mass moving past
             // it and its own spin through its inertia
@@ -4656,8 +4538,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
             for (int i = 0; i < n; i++)
             {
                 Rigidbody rb = loadRb[i];
-                double pm = rb.mass;
-                Vector3d r = (Vector3d)rb.worldCenterOfMass - c, u = (Vector3d)rb.velocity - vv;
+                double pm = loadMass[i];
+                Vector3d r = (Vector3d)loadCom[i] - c, u = (Vector3d)loadVel[i] - vv;
                 lx += pm * (r.y * u.z - r.z * u.y);
                 ly += pm * (r.z * u.x - r.x * u.z);
                 lz += pm * (r.x * u.y - r.y * u.x);
@@ -4670,21 +4552,33 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 iyz -= pm * r.y * r.z;
                 Quaternion q = rb.rotation * rb.inertiaTensorRotation;
                 Vector3 it = rb.inertiaTensor, wi = rb.angularVelocity;
-                for (int ax = 0; ax < 3; ax++)
-                {
-                    Vector3 e = q * (ax == 0 ? Vector3.right : ax == 1 ? Vector3.up : Vector3.forward);
-                    double k = ax == 0 ? it.x : ax == 1 ? it.y : it.z;
-                    double ew = k * Vector3.Dot(e, wi);
-                    lx += ew * e.x;
-                    ly += ew * e.y;
-                    lz += ew * e.z;
-                    ixx += k * e.x * e.x;
-                    iyy += k * e.y * e.y;
-                    izz += k * e.z * e.z;
-                    ixy += k * e.x * e.y;
-                    ixz += k * e.x * e.z;
-                    iyz += k * e.y * e.z;
-                }
+                loadIt[i] = it;
+                loadAngVel[i] = wi;
+
+                // Extract orthonormal principal axes from unit quaternion q once (reused in force pass below)
+                float qx = q.x, qy = q.y, qz = q.z, qw = q.w;
+                float xx2 = 2f * qx * qx, yy2 = 2f * qy * qy, zz2 = 2f * qz * qz;
+                float xy2 = 2f * qx * qy, xz2 = 2f * qx * qz, yz2 = 2f * qy * qz;
+                float wx2 = 2f * qw * qx, wy2 = 2f * qw * qy, wz2 = 2f * qw * qz;
+                var e0 = new Vector3(1f - yy2 - zz2, xy2 + wz2, xz2 - wy2);
+                var e1 = new Vector3(xy2 - wz2, 1f - xx2 - zz2, yz2 + wx2);
+                var e2 = new Vector3(xz2 + wy2, yz2 - wx2, 1f - xx2 - yy2);
+                loadE0[i] = e0;
+                loadE1[i] = e1;
+                loadE2[i] = e2;
+
+                double ew0 = it.x * (e0.x * wi.x + e0.y * wi.y + e0.z * wi.z);
+                double ew1 = it.y * (e1.x * wi.x + e1.y * wi.y + e1.z * wi.z);
+                double ew2 = it.z * (e2.x * wi.x + e2.y * wi.y + e2.z * wi.z);
+                lx += ew0 * e0.x + ew1 * e1.x + ew2 * e2.x;
+                ly += ew0 * e0.y + ew1 * e1.y + ew2 * e2.y;
+                lz += ew0 * e0.z + ew1 * e1.z + ew2 * e2.z;
+                ixx += it.x * e0.x * e0.x + it.y * e1.x * e1.x + it.z * e2.x * e2.x;
+                iyy += it.x * e0.y * e0.y + it.y * e1.y * e1.y + it.z * e2.y * e2.y;
+                izz += it.x * e0.z * e0.z + it.y * e1.z * e1.z + it.z * e2.z * e2.z;
+                ixy += it.x * e0.x * e0.y + it.y * e1.x * e1.y + it.z * e2.x * e2.y;
+                ixz += it.x * e0.x * e0.z + it.y * e1.x * e1.z + it.z * e2.x * e2.z;
+                iyz += it.x * e0.y * e0.z + it.y * e1.y * e1.z + it.z * e2.y * e2.z;
             }
             // I^-1 by the cofactors of a symmetric I: its spin (I w = L) and the water's turn (I alpha = t)
             double c00 = iyy * izz - iyz * iyz, c01 = ixz * iyz - ixy * izz, c02 = ixy * iyz - ixz * iyy;
@@ -4692,26 +4586,28 @@ namespace FerramAerospaceResearch.FARAeroComponents
             if (!(det > 1e-9 * tr * tr * tr))
                 return;
             double c11 = ixx * izz - ixz * ixz, c12 = ixy * ixz - ixx * iyz, c22 = ixx * iyy - ixy * ixy;
-            Vector3d Solve3(double x, double y, double z) =>
-                new Vector3d((c00 * x + c01 * y + c02 * z) / det, (c01 * x + c11 * y + c12 * z) / det, (c02 * x + c12 * y + c22 * z) / det);
-            Vector3d wv = Solve3(lx, ly, lz), alpha = Solve3(t.x, t.y, t.z), a = f / m;
+            double invDet = 1.0 / det;
+            var wv = new Vector3d((c00 * lx + c01 * ly + c02 * lz) * invDet,
+                                  (c01 * lx + c11 * ly + c12 * lz) * invDet,
+                                  (c02 * lx + c12 * ly + c22 * lz) * invDet);
+            var alpha = new Vector3d((c00 * t.x + c01 * t.y + c02 * t.z) * invDet,
+                                     (c01 * t.x + c11 * t.y + c12 * t.z) * invDet,
+                                     (c02 * t.x + c12 * t.y + c22 * t.z) * invDet);
+            Vector3d a = f / m;
             Vector3 wvf = (Vector3)wv, al = (Vector3)alpha;
             float dampK = (float)(Math.Max(0, damp) / TimeWarp.fixedDeltaTime), sh = (float)Math.Max(0, share);
             for (int i = 0; i < n; i++)
             {
                 Rigidbody rb = loadRb[i];
-                Vector3d r = (Vector3d)rb.worldCenterOfMass - c;
-                float rbMass = rb.mass;
+                Vector3d r = (Vector3d)loadCom[i] - c;
+                float rbMass = loadMass[i];
                 Vector3 fd = (Vector3)(rbMass * (a + Vector3d.Cross(alpha, r)));
-                Vector3 vOff = rb.velocity - (Vector3)(vv + Vector3d.Cross(wv, r)), wOff = rb.angularVelocity - wvf, td = Vector3.zero;
-                Quaternion q = rb.rotation * rb.inertiaTensorRotation;
-                Vector3 it = rb.inertiaTensor;
-                for (int ax = 0; ax < 3; ax++)
-                {
-                    Vector3 e = q * (ax == 0 ? Vector3.right : ax == 1 ? Vector3.up : Vector3.forward);
-                    float k = ax == 0 ? it.x : ax == 1 ? it.y : it.z;
-                    td += e * (k * (sh * Vector3.Dot(e, al) - dampK * Vector3.Dot(e, wOff)));
-                }
+                Vector3 vOff = loadVel[i] - (Vector3)(vv + Vector3d.Cross(wv, r)), wOff = loadAngVel[i] - wvf;
+                Vector3 it = loadIt[i], e0 = loadE0[i], e1 = loadE1[i], e2 = loadE2[i];
+                float c0 = it.x * (sh * (e0.x * al.x + e0.y * al.y + e0.z * al.z) - dampK * (e0.x * wOff.x + e0.y * wOff.y + e0.z * wOff.z));
+                float c1 = it.y * (sh * (e1.x * al.x + e1.y * al.y + e1.z * al.z) - dampK * (e1.x * wOff.x + e1.y * wOff.y + e1.z * wOff.z));
+                float c2 = it.z * (sh * (e2.x * al.x + e2.y * al.y + e2.z * al.z) - dampK * (e2.x * wOff.x + e2.y * wOff.y + e2.z * wOff.z));
+                Vector3 td = e0 * c0 + e1 * c1 + e2 * c2;
                 Vector3 df = (fd - loadF[i]) * sh - vOff * (rbMass * dampK), dt = td - loadT[i] * sh;
                 if (df.sqrMagnitude > 0)
                     rb.AddForce(df);

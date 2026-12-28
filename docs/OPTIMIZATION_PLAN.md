@@ -150,7 +150,25 @@ Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified
 
 ---
 
-### Phase 4 — Hydrodynamics Acceleration (`PartHydrodynamics.cs` + `TriangleBvh.cs`)
+### Phase 4 — Hydrodynamics & `TriangleBvh` Acceleration (`PartHydrodynamics.cs` + `TriangleBvh.cs` + `KSPBurst`) (**COMPLETED**)
+
+Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified, **487/487** offline unit tests including exact brute-force `TriangleBvh` `AnyHit`/`NearestHit` parity, exact O(T_a log T_b) `ComputeContacts` vs brute-force `Inside`/`FacesAgainst` parity, exact Archimedes buoyancy & rim clipping in `GatherTransformAndClip`, and exact `Math.Tanh` parity in `SumHydrostaticFans` passing):
+
+- **New Burst BVH & Hydrodynamics Kernels (`FerramAerospaceResearch.Base/Geometry/Hydro/`):**
+  - `HydroBatchTypes.cs`: 32-byte cache-line-aligned DFS pre-order `BvhNode` (2 nodes per 64-byte cache line, implicit left child `node + 1`), contiguous leaf-ordered `BvhTri` (40 bytes, zero `order[]` indirection), `HydroStripSummary`, `HydroGatherOut`.
+  - `BvhBurstKernels.cs`: `[BurstCompile]` Cdecl function pointers for iterative zero-recursion `Build`, thread-safe stackalloc `AnyHit` & `NearestHit`, and O(T_a log T_b) `ComputeContacts` (BVH-accelerated `BvhInside` + segment-pruned `BvhFacesAgainst`).
+  - `HydroBurstKernels.cs`: `[BurstCompile]` Cdecl function pointers for `TransformAndComputeDepths`, `ClipAndIntegrateHydrostatics` (Sutherland-Hodgman water clipping + exact linear hydrostatic fan integration + rim clipping), and `SumHydrostaticFans` (`math.tanh` transom/step ventilation pass).
+- **Managed Hot-Path Fixes:**
+  - `TriangleBvh.cs`: rebuilt over `BvhBurstKernels` with `[ThreadStatic]` build scratch (eliminates 6 resizing `List<T>` builders + `.ToArray()` copies + mutable `int[] stack`, making queries 100% thread-safe).
+  - `PartHydrodynamics.cs`: replaced O(T_a × T_b) `ContactsWith` (`Inside`/`FacesAgainst`) with single-call `other.OwnBvh().ComputeContacts(...)`; cached `Intake()` per `meshVersion` (O(1) fast exit on non-air-breathing parts); moved `Gather` transform/clip/integration and `SolveHull` hydrostatic fan `tanh` pass to `HydroBurstKernels` (removing 12 per-part heap scratch arrays); halved Unity native `Rigidbody` property calls and quaternion rotations in `VesselLoads()`.
+  - `FARAeroPartModule.cs`: cached `HoldStockDisplacement()` inputs to skip redundant `DragCubes` divisions on dry parts below 5 km altitude.
+- **Measured Offline Deltas (Phase 0 → Phase 4, Managed Fallback on .NET 4.8 x64, prior to KSPBurst LLVM-12 AVX2 speedup in KSP):**
+  - `TriangleBvh_Build_4096Tris`: **14.14 ms → 1.77 ms (~8.0× faster)**, **487.2 KB → 240.8 KB (-50.6% RAM)**, **GC=(0/0/0)**.
+  - `Hydro_ComputeContacts_512x512`: **275.4 µs** (0.28 ms vs O(T_a × T_b) 262k brute-force tests), **0.8 KB floor**, **GC=(0/0/0)**.
+  - `Hydro_GatherClip_512Tris_x100`: **180.5 µs/tick** (0.18 ms/tick for full 512-tri transform + clip + hydrostatic integration), **0.8 KB floor**, **GC=(0/0/0)**.
+  - `Hydro_SumFans_1000Fans_x100`: **28.2 µs/tick** (0.028 ms/tick for 1,000 fans with `math.tanh`), **0.8 KB floor**, **GC=(0/0/0)**.
+
+*(Original Phase 4 specification preserved below:)*
 
 1. **Pure-C# Fixes:**
    - Cache `PartHydrodynamics.Intake` per part (`L580-611`), precompute `SeaReaches` 8-ray `cos`/`sin` table, skip dry parts in `VesselLoads` (`L4585-4694`) where rigidbody queries aren't needed, and replace `ContactsWith`'s O(T_a × T_b) brute-force `Inside`/`FacesAgainst` (`L2540-2585`) with existing `TriangleBvh`.
