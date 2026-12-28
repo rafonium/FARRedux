@@ -79,7 +79,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             // ReSharper restore ParameterHidesMember
         }
 
-        public Vector3 LocalVelocity(FARAeroSection.PartData pd)
+        public Vector3 LocalVelocity(in FARAeroSection.PartData pd)
         {
             // A snapshot prediction reads the parts captured with the snapshot; a part that was not captured is
             // left out (zero velocity is skipped), since reading it live is not allowed off the main thread.
@@ -99,7 +99,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return pd.aeroModule.part.partTransform.InverseTransformVector(worldVel);
         }
 
-        public void ApplyForce(FARAeroSection.PartData pd, Vector3 localVel, Vector3 forceVector, Vector3 torqueVector)
+        public void ApplyForce(in FARAeroSection.PartData pd, Vector3 localVel, Vector3 forceVector, Vector3 torqueVector)
         {
             double tmp = 0.0005 * Vector3.SqrMagnitude(localVel);
             double dynamicPressurekPa = tmp * atmDensity;

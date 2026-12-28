@@ -117,12 +117,15 @@ namespace ferram4
                 return (Chart26(m, a * t, t, l) - xLe) / mac;
             // through Mach 1: from the subsonic chart at M 0.6 by the transonic one's points to the supersonic at M 1.4
             double m0 = SubsonicEnd, x0 = (Chart26(SubsonicEnd, a * t, t, l) - xLe) / mac;
+            double tc23 = Math.Pow(tc, 2.0 / 3);
+            double aTc13 = a * Math.Pow(tc, 1.0 / 3);
+            double aTan = a * t;
             foreach (double vb in W3)
             {
-                double mv = Math.Sqrt(1 + vb * Math.Pow(tc, 2.0 / 3));
+                double mv = Math.Sqrt(1 + vb * tc23);
                 if (mv <= m0 || mv >= SupersonicStart)
                     continue;
-                double xv = (Chart30(a * Math.Pow(tc, 1.0 / 3), a * t, vb, l) - xLe) / mac;
+                double xv = (Chart30(aTc13, aTan, vb, l) - xLe) / mac;
                 if (m <= mv)
                     return x0 + (m - m0) / (mv - m0) * (xv - x0);
                 m0 = mv;
@@ -148,12 +151,14 @@ namespace ferram4
 
             double mac = 2.0 / 3 * (1 + l + l * l) / (1 + l);
             double m0 = SubsonicEnd, x0 = 0.25;
+            double tc23 = Math.Pow(tc, 2.0 / 3);
+            double aTc13 = a * Math.Pow(tc, 1.0 / 3);
             foreach (double vb in W3)
             {
-                double mv = Math.Sqrt(1 + vb * Math.Pow(tc, 2.0 / 3));
+                double mv = Math.Sqrt(1 + vb * tc23);
                 if (mv <= m0 || mv >= SupersonicStart)
                     continue;
-                double xv = Chart30(a * Math.Pow(tc, 1.0 / 3), 0, vb, l) / mac;
+                double xv = Chart30(aTc13, 0, vb, l) / mac;
                 if (m <= mv)
                     return x0 + (m - m0) / (mv - m0) * (xv - x0);
                 m0 = mv;

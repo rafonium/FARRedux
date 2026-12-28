@@ -63,12 +63,13 @@ namespace FerramAerospaceResearch
             if (a == b)
                 return true;
 
-            // a or b is zero or both are extremely close to it
-            // relative error is less meaningful here
+            double diff = Math.Abs(a - b);
+            if (a == 0 || b == 0)
+                return diff < epsilon * double.Epsilon;
+
             double absA = Math.Abs(a);
             double absB = Math.Abs(b);
-            double diff = Math.Abs(a - b);
-            if (a == 0 || b == 0 || absA + absB < double.Epsilon)
+            if (absA + absB < double.Epsilon)
                 return diff < epsilon * double.Epsilon;
 
             // use relative error
@@ -93,12 +94,13 @@ namespace FerramAerospaceResearch
             if (a == b)
                 return true;
 
-            // a or b is zero or both are extremely close to it
-            // relative error is less meaningful here
+            float diff = Mathf.Abs(a - b);
+            if (a == 0 || b == 0)
+                return diff < epsilon * float.Epsilon;
+
             float absA = Mathf.Abs(a);
             float absB = Mathf.Abs(b);
-            float diff = Mathf.Abs(a - b);
-            if (a == 0 || b == 0 || absA + absB < float.Epsilon)
+            if (absA + absB < float.Epsilon)
                 return diff < epsilon * float.Epsilon;
 
             // use relative error
@@ -113,6 +115,21 @@ namespace FerramAerospaceResearch
             y *= x - x1;
             y += y1;
             return y;
+        }
+
+        public static double Clamp(this double val, double min, double max)
+        {
+            return val < min ? min : val > max ? max : val;
+        }
+
+        public static float Clamp(this float val, float min, float max)
+        {
+            return val < min ? min : val > max ? max : val;
+        }
+
+        public static int Clamp(this int val, int min, int max)
+        {
+            return val < min ? min : val > max ? max : val;
         }
 
         public static T Clamp<T>(this T val, T min, T max) where T : IComparable<T>

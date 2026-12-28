@@ -244,6 +244,8 @@ namespace FerramAerospaceResearch
 
         public static bool IsCustom { get; private set; }
 
+        internal static bool IsAdiabaticIndexCustom => adiabaticIndexFunction.IsCustom;
+
         /// <summary>Changes each time a function is set: a result computed under the old functions is stale.</summary>
         internal static int Version { get; private set; }
 
@@ -268,6 +270,8 @@ namespace FerramAerospaceResearch
         /// <returns>Wind as a Vector3 (unit is m/s)</returns>
         public static Vector3 GetWind(CelestialBody body, Part part, Vector3 position)
         {
+            if (!windFunction.IsCustom)
+                return Vector3.zero;
             return windFunction.Invoke(body, part, position);
         }
 
@@ -291,6 +295,8 @@ namespace FerramAerospaceResearch
         /// <returns>Pressure in Pa</returns>
         public static double GetPressure(CelestialBody body, Vector3d latLonAltitude, double ut)
         {
+            if (!pressureFunction.IsCustom)
+                return body.GetPressure(latLonAltitude.z) * 1000;
             return pressureFunction.Invoke(body, latLonAltitude, ut);
         }
 
@@ -336,6 +342,8 @@ namespace FerramAerospaceResearch
         /// <returns>Temperature in K</returns>
         public static double GetTemperature(CelestialBody body, Vector3d latLonAltitude, double ut)
         {
+            if (!temperatureFunction.IsCustom)
+                return body.GetTemperature(latLonAltitude.z);
             return temperatureFunction.Invoke(body, latLonAltitude, ut);
         }
 
@@ -376,6 +384,8 @@ namespace FerramAerospaceResearch
         /// <returns>Adiabatic index</returns>
         public static double GetAdiabaticIndex(CelestialBody body, Vector3d latLonAltitude, double ut)
         {
+            if (!adiabaticIndexFunction.IsCustom)
+                return body.atmosphereAdiabaticIndex;
             return adiabaticIndexFunction.Invoke(body, latLonAltitude, ut);
         }
 

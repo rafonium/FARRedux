@@ -68,9 +68,18 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private static void UpdateThermodynamicsPre(ModularFlightIntegrator fi)
         {
-            bool voxelizationCompleted =
-                (fi.Vessel.vesselModules.Find(module => module is FARVesselAero) as FARVesselAero)?
-                .HasEverValidVoxelization() ?? false;
+            FARVesselAero vesselAero = null;
+            var vms = fi.Vessel.vesselModules;
+            for (int i = 0; i < vms.Count; i++)
+            {
+                if (vms[i] is FARVesselAero fva)
+                {
+                    vesselAero = fva;
+                    break;
+                }
+            }
+
+            bool voxelizationCompleted = vesselAero?.HasEverValidVoxelization() ?? false;
 
             for (int i = 0; i < fi.PartThermalDataCount; i++)
             {
@@ -106,6 +115,23 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private static void UpdateAerodynamics(ModularFlightIntegrator fi, Part part)
         {
+            if (part.atmDensity <= 0 && part.submergedPortion <= 0)
+            {
+                part.submergedDynamicPressurekPa = 0;
+                part.dynamicPressurekPa = 0;
+                part.dragVectorMag = 0f;
+                part.dragVectorSqrMag = 0f;
+                part.dragVector = Vector3.zero;
+                part.dragVectorDir = Vector3.zero;
+                part.dragVectorDirLocal = Vector3.zero;
+                part.dragScalar = 0f;
+                part.bodyLiftScalar = 0f;
+                Rigidbody vacRb = part.rb;
+                if (vacRb != null && vacRb.angularDrag != 0f)
+                    vacRb.angularDrag = 0f;
+                return;
+            }
+
             if (part.submergedPortion > 0 &&
                 part.FindModuleImplementingFast<FARAeroPartModule>() is FARAeroPartModule aeroModule)
                 aeroModule.ApplyWaterDrag();

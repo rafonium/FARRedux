@@ -72,6 +72,10 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
 
         // the vessel's stock lifting surfaces (FARDebugValues.modelFixes)
         private List<ModuleLiftingSurface> _stockSurfaces = new List<ModuleLiftingSurface>();
+        private readonly List<ModuleEngines> _cachedEngines = new List<ModuleEngines>();
+        private readonly List<ModuleResourceIntake> _cachedIntakes = new List<ModuleResourceIntake>();
+        private readonly List<PartResource> _cachedIntakeResources = new List<PartResource>();
+        private int _cachedEnginePartCount = -1;
         private bool useWingArea;
         private double wingArea;
 
@@ -98,6 +102,7 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
             _currentAeroModules = newAeroModules;
             _LEGACY_currentWingAeroModel = legacyWingModels;
             _stockSurfaces = StockLiftingSurfaces.Find(_vessel != null ? _vessel.parts : null);
+            _cachedEnginePartCount = -1;
             wingArea = 0;
             useWingArea = false;
             foreach (FARWingAerodynamicModel w in legacyWingModels)
@@ -109,10 +114,37 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
             }
         }
 
+        private void RefreshEngineAndIntakeCache(List<Part> partsList)
+        {
+            _cachedEngines.Clear();
+            _cachedIntakes.Clear();
+            _cachedIntakeResources.Clear();
+            _cachedEnginePartCount = partsList.Count;
+            for (int i = 0; i < partsList.Count; i++)
+            {
+                Part p = partsList[i];
+                if (p == null)
+                    continue;
+                var engineModules = p.FindModulesImplementingReadOnly<ModuleEngines>();
+                for (int j = 0; j < engineModules.Count; j++)
+                    _cachedEngines.Add((ModuleEngines)engineModules[j]);
+                var intakeModules = p.FindModulesImplementingReadOnly<ModuleResourceIntake>();
+                for (int j = 0; j < intakeModules.Count; j++)
+                {
+                    var intake = (ModuleResourceIntake)intakeModules[j];
+                    _cachedIntakes.Add(intake);
+                    _cachedIntakeResources.Add(p.Resources[intake.resourceName]);
+                }
+            }
+        }
+
         public VesselFlightInfo UpdatePhysicsParameters()
         {
             vesselInfo = new VesselFlightInfo();
             if (_vessel == null)
+                return vesselInfo;
+            // Inactive packed vessels do not need per-tick GUI/telemetry calculations
+            if (_vessel.packed && _vessel != FlightGlobals.ActiveVessel)
                 return vesselInfo;
 
             Vector3d velVector = _vessel.srf_velocity -
@@ -283,35 +315,48 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
             _burningFuelIds.Clear();
 
             List<Part> partsList = _vessel.Parts;
-            foreach (Part p in partsList)
+            if (_cachedEnginePartCount != partsList.Count)
+                RefreshEngineAndIntakeCache(partsList);
+
+            for (int i = 0; i < partsList.Count; i++)
             {
+                Part p = partsList[i];
                 Rigidbody rb = p.rb;
                 if (rb != null)
                 {
                     vesselInfo.fullMass += rb.mass;
                     vesselInfo.dryMass += p.mass;
                 }
+            }
 
-                var engineModules = p.FindModulesImplementingReadOnly<ModuleEngines>();
-                foreach (ModuleEngines e in engineModules)
+            for (int i = 0; i < _cachedEngines.Count; i++)
+            {
+                ModuleEngines e = _cachedEngines[i];
+                if (e == null)
                 {
-                    FuelConsumptionFromEngineModule(e,
-                                                    ref totalThrust,
-                                                    ref totalThrust_Isp,
-                                                    ref fuelConsumptionVol,
-                                                    ref fuelBurnMassRateT,
-                                                    ref airDemandVol,
-                                                    invDeltaTime);
+                    RefreshEngineAndIntakeCache(partsList);
+                    break;
                 }
+                FuelConsumptionFromEngineModule(e,
+                                                ref totalThrust,
+                                                ref totalThrust_Isp,
+                                                ref fuelConsumptionVol,
+                                                ref fuelBurnMassRateT,
+                                                ref airDemandVol,
+                                                invDeltaTime);
+            }
 
-                var intakeModules = p.FindModulesImplementingReadOnly<ModuleResourceIntake>();
-                foreach (ModuleResourceIntake intake in intakeModules)
+            for (int i = 0; i < _cachedIntakes.Count; i++)
+            {
+                ModuleResourceIntake intake = _cachedIntakes[i];
+                if (intake == null)
+                    continue;
+                if (intake.intakeEnabled)
                 {
-                    if (intake.intakeEnabled)
-                    {
-                        airAvailableVol += intake.airFlow * intakeAirDensity / invDeltaTime;
-                        vesselInfo.fullMass -= p.Resources[intake.resourceName].amount * intakeAirDensity;
-                    }
+                    airAvailableVol += intake.airFlow * intakeAirDensity / invDeltaTime;
+                    PartResource res = _cachedIntakeResources[i];
+                    if (res != null)
+                        vesselInfo.fullMass -= res.amount * intakeAirDensity;
                 }
             }
 

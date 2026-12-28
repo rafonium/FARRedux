@@ -126,9 +126,15 @@ namespace FerramAerospaceResearch.FARAeroComponents
             }
         }
 
+        public bool HasIntakes => _intakeTransforms.Count > 0;
+
         public void ApplyIntakeRamDrag(float machNumber, Vector3 vesselVelNorm)
         {
+            if (_intakeTransforms.Count == 0)
+                return;
             float currentRamDrag = CalculateRamDrag(machNumber);
+            if (currentRamDrag <= 0)
+                return;
             ApplyIntakeDrag(currentRamDrag, vesselVelNorm);
         }
 

@@ -44,7 +44,16 @@ Measured via `FAR_BENCHMARK=1 .\ksp-dev.cmd dotnet test forks\FARRedux\KspTests\
 
 ## 3. Phased Optimization Roadmap
 
-### Phase 1 — High-Impact Pure-C# Quick Wins, Early-Outs & Zero-GC Hot Paths (Low Risk)
+### Phase 1 — High-Impact Pure-C# Quick Wins, Early-Outs & Zero-GC Hot Paths (**COMPLETED**)
+
+Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified, **474/474** offline unit tests passing):
+- **Measured Offline Deltas:**
+  - `WingDownwash_SupersonicGradient_10k`: **25,544.3 KB / 41 Gen0 GCs → 0.8 KB (harness floor) / 0 GCs** (`stackalloc` in `WingDownwash.Table.At`).
+  - `SimThreadContext_PredictCycle_100k`: **4.89 ms / 100k cycles (48.9 ns/op), 0 B allocated / 0 GCs** (pooled per-slot `PredictionCall`).
+  - `FARVesselAero` predictions (`SimulateAeroPropertiesAt`, `SimulateSnapshot`, `SimulateWings`): per-slot pooled `FARCenterQuery` + grow-only flat `WingSolve` buffers (eliminates ~15 + `N_wings` allocations per trajectory step).
+  - Live-flight hot-path wins (verified by static review + unit tests; live frame-time verification pending in KSP): vacuum/packed/dry-air early-outs in `ModularFlightIntegratorRegisterer`, `FARVesselAero`, `FARAeroPartModule` (`Update` + `WaterTearsOff`), `FARControllableSurface`, `RealChuteFAR`, `PhysicsCalcs`, `FlightGUI`; compiled delegates + vessel caching in `Propwash` & `StockRotors`; `!IsCustom` fast-paths in `FARAtmosphere` & `FARAeroUtil.CurrentAdiabaticIndex`; per-slot `PlanarCarryover` cache; `FARAeroSection` loop hoisting + `in PartData`; `FARMathUtil` non-generic `Clamp` overloads; `WingAerodynamicCenter` hoisted `Math.Pow`; `FARWingInteraction` `EffectiveUpstreamInfluence <= 0` early-out; `PartHydrodynamics.SeaReaches` unrolled + trig table.
+
+*(Checklist of completed Phase 1 targets below:)*
 
 Targets immediate FPS stability, vacuum/orbit overhead elimination, and steady-state GC removal with zero behavioral change.
 

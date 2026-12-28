@@ -13,6 +13,7 @@ Breaking Ground rotors and servos on a flying vessel, for the stock lifting surf
 
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using Expansions.Serenity;
 using KSPCommunityFixes;
@@ -48,8 +49,26 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // a stopped servo's parts this far from where the voxel model has them: voxelize again
         private const float MovedMetres = 0.02f, MovedDegrees = 1;
 
-        private static readonly FieldInfo rateField =
-            typeof(BaseServo).GetField("transformRateOfMotion", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly Func<BaseServo, float> rateGetter = BuildRateGetter();
+
+        private static Func<BaseServo, float> BuildRateGetter()
+        {
+            FieldInfo rateField = typeof(BaseServo).GetField(
+                "transformRateOfMotion", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            if (rateField == null)
+                return null;
+            try
+            {
+                ParameterExpression p = Expression.Parameter(typeof(BaseServo), "s");
+                MemberExpression access = Expression.Field(p, rateField);
+                Expression asFloat = rateField.FieldType == typeof(float) ? (Expression)access : Expression.Convert(access, typeof(float));
+                return Expression.Lambda<Func<BaseServo, float>>(asFloat, p).Compile();
+            }
+            catch
+            {
+                return s => (float)rateField.GetValue(s);
+            }
+        }
 
         private sealed class Rotor
         {
@@ -94,6 +113,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 refresh = wasOff && servos.Count > 0;
                 wasOff = false;
             }
+
+            if (vessel.packed || (rotors.Count == 0 && servos.Count == 0))
+                return refresh;
 
             foreach (Rotor r in rotors)
             {
@@ -223,7 +245,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
         }
 
         private static float Rpm(ModuleRoboticServoRotor r) =>
-            rateField != null ? (float)rateField.GetValue(r) : r.normalizedOutput * r.rpmLimit;
+            rateGetter != null ? rateGetter(r) : r.normalizedOutput * r.rpmLimit;
 
         // a servo's moving half on its base (the part's own transform)
         private static void Pose(Servo s, out Vector3 pos, out Quaternion rot)

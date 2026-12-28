@@ -1056,6 +1056,16 @@ namespace FerramAerospaceResearch.RealChuteLite
             //Flight values
             if (!HighLogic.LoadedSceneIsFlight || FlightGlobals.ActiveVessel == null || part.Rigidbody == null)
                 return;
+
+            if (!staged && (part.atmDensity <= 0 || (vessel != null && vessel.packed)))
+            {
+                atmDensity = 0;
+                atmPressure = 0;
+                convFlux = 0;
+                CalculateSafeToDeployEstimate();
+                return;
+            }
+
             pos = part.partTransform.position;
             asl = FlightGlobals.getAltitudeAtPos(pos);
             trueAlt = asl;

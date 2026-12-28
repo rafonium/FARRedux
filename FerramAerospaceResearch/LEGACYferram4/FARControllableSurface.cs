@@ -764,7 +764,7 @@ namespace ferram4
                 CalculateSurfaceFunctions();
             }
 
-            if (animated)
+            if (animated && !(vessel != null && vessel.packed))
             {
                 // make sure the transform is still alive
                 if (movableSection == null)

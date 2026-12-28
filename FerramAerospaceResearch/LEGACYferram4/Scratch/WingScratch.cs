@@ -117,6 +117,12 @@ namespace ferram4
         // Working wing centroid in world space
         public Vector3d CurWingCentroid;
 
+        // Per-slot cache for the 24-iteration PlanarCarryover integral (called twice per wing/tick:
+        // once from CarryShare in CalculateAerodynamicCenter, then again from SupersonicWingBody in CalculateCoefficients)
+        public double CachedPlanarP = double.NaN;
+        public double CachedPlanarQ = double.NaN;
+        public double CachedPlanarVal;
+
         // The wing's live state captured with a vessel snapshot, installed on the slot for one snapshot prediction:
         // valid while CaptureStamp is that prediction's stamp (SimThreadContext.SnapshotStamp).
         public long CaptureStamp;

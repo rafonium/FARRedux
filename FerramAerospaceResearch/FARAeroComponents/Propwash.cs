@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using UnityEngine;
 
@@ -30,63 +31,190 @@ namespace FerramAerospaceResearch.FARAeroComponents
             public float Radius, Thrust;   // m, N
         }
 
-        private static readonly Dictionary<Guid, (double time, List<Disc> discs)> cache = new Dictionary<Guid, (double, List<Disc>)>();
-        private static readonly Dictionary<Type, (FieldInfo thrust, FieldInfo diam, FieldInfo solver, MethodInfo getDiam)> types =
-            new Dictionary<Type, (FieldInfo, FieldInfo, FieldInfo, MethodInfo)>();
+        private sealed class PropAccessor
+        {
+            public Func<object, double> GetThrust;
+            public Func<object, double> GetDiam;
+            public Func<object, object> GetSolver;
+            public Func<object, double> GetSolverDiam;
+        }
+
+        private struct PropEngineRef
+        {
+            public ModuleEngines Engine;
+            public PropAccessor Accessor;
+        }
+
+        private sealed class VesselCache
+        {
+            public double Time = double.NaN;
+            public int PartCount = -1;
+            public readonly List<PropEngineRef> Engines = new List<PropEngineRef>();
+            public readonly List<Disc> Discs = new List<Disc>();
+        }
+
+        private static readonly Dictionary<Guid, VesselCache> cache = new Dictionary<Guid, VesselCache>();
+        private static readonly Dictionary<Type, PropAccessor> types = new Dictionary<Type, PropAccessor>();
         private static readonly Vector3[] corners = new Vector3[4];
+
+        private static void RebuildEngines(Vessel v, VesselCache vc)
+        {
+            vc.Engines.Clear();
+            vc.PartCount = v.parts.Count;
+            List<Part> parts = v.parts;
+            for (int pi = 0; pi < parts.Count; pi++)
+            {
+                Part p = parts[pi];
+                if (p == null)
+                    continue;
+                PartModuleList mods = p.Modules;
+                for (int mi = 0; mi < mods.Count; mi++)
+                {
+                    if (!(mods[mi] is ModuleEngines e))
+                        continue;
+                    PropAccessor acc = Accessor(e.GetType());
+                    if (acc != null)
+                        vc.Engines.Add(new PropEngineRef { Engine = e, Accessor = acc });
+                }
+            }
+        }
 
         private static List<Disc> Discs(Vessel v)
         {
             double now = Time.fixedTime;
-            if (cache.TryGetValue(v.id, out var c) && c.time == now)
-                return c.discs;
-            List<Disc> list = c.discs ?? new List<Disc>();
+            if (!cache.TryGetValue(v.id, out VesselCache vc))
+            {
+                if (cache.Count > 64)
+                    cache.Clear();
+                vc = new VesselCache();
+                cache[v.id] = vc;
+            }
+
+            int partCount = v.parts.Count;
+            if (vc.PartCount != partCount)
+                RebuildEngines(v, vc);
+
+            if (vc.Engines.Count == 0)
+            {
+                vc.Time = now;
+                if (vc.Discs.Count > 0)
+                    vc.Discs.Clear();
+                return vc.Discs;
+            }
+
+            if (vc.Time == now)
+                return vc.Discs;
+
+            vc.Time = now;
+            List<Disc> list = vc.Discs;
             list.Clear();
-            foreach (Part p in v.parts)
-                foreach (PartModule m in p.Modules)
+            for (int i = 0; i < vc.Engines.Count; i++)
+            {
+                PropEngineRef entry = vc.Engines[i];
+                ModuleEngines e = entry.Engine;
+                if (e == null)
                 {
-                    if (!(m is ModuleEngines e) || !e.EngineIgnited || e.thrustTransforms == null || e.thrustTransforms.Count == 0)
-                        continue;
-                    var f = Fields(m.GetType());
-                    if (f.thrust == null)
-                        continue;
-                    double thrust = Convert.ToDouble(f.thrust.GetValue(m)) * 1000;
-                    double diam = f.diam != null ? Convert.ToDouble(f.diam.GetValue(m)) : -1;
-                    if (!(diam > 0) && f.solver != null && f.getDiam != null)
-                    {
-                        object solver = f.solver.GetValue(m);
-                        if (solver != null)
-                            diam = Convert.ToDouble(f.getDiam.Invoke(solver, null));
-                    }
-                    if (!(thrust > 0) || !(diam > 0))
-                        continue;
-                    Transform t = e.thrustTransforms[0];
-                    list.Add(new Disc { Center = t.position, Axis = -t.forward, Radius = (float)(diam / 2), Thrust = (float)thrust });
+                    RebuildEngines(v, vc);
+                    list.Clear();
+                    i = -1;
+                    continue;
                 }
-            cache[v.id] = (now, list);
-            if (cache.Count > 64)
-                cache.Clear();
+                if (!e.EngineIgnited || e.thrustTransforms == null || e.thrustTransforms.Count == 0)
+                    continue;
+
+                PropAccessor acc = entry.Accessor;
+                double thrust = acc.GetThrust(e) * 1000.0;
+                double diam = acc.GetDiam != null ? acc.GetDiam(e) : -1.0;
+                if (!(diam > 0) && acc.GetSolver != null && acc.GetSolverDiam != null)
+                {
+                    object solver = acc.GetSolver(e);
+                    if (solver != null)
+                        diam = acc.GetSolverDiam(solver);
+                }
+                if (!(thrust > 0) || !(diam > 0))
+                    continue;
+                Transform t = e.thrustTransforms[0];
+                list.Add(new Disc { Center = t.position, Axis = -t.forward, Radius = (float)(diam / 2), Thrust = (float)thrust });
+            }
             return list;
         }
 
-        private static (FieldInfo thrust, FieldInfo diam, FieldInfo solver, MethodInfo getDiam) Fields(Type t)
+        private static Func<object, double> CompileDoubleFieldGetter(FieldInfo field)
         {
-            if (types.TryGetValue(t, out var f))
-                return f;
+            if (field == null)
+                return null;
+            try
+            {
+                ParameterExpression p = Expression.Parameter(typeof(object), "o");
+                MemberExpression access = Expression.Field(Expression.Convert(p, field.DeclaringType), field);
+                Expression toDouble = field.FieldType == typeof(double) ? (Expression)access : Expression.Convert(access, typeof(double));
+                return Expression.Lambda<Func<object, double>>(toDouble, p).Compile();
+            }
+            catch
+            {
+                return o => Convert.ToDouble(field.GetValue(o));
+            }
+        }
+
+        private static Func<object, object> CompileObjectFieldGetter(FieldInfo field)
+        {
+            if (field == null)
+                return null;
+            try
+            {
+                ParameterExpression p = Expression.Parameter(typeof(object), "o");
+                MemberExpression access = Expression.Field(Expression.Convert(p, field.DeclaringType), field);
+                return Expression.Lambda<Func<object, object>>(Expression.Convert(access, typeof(object)), p).Compile();
+            }
+            catch
+            {
+                return o => field.GetValue(o);
+            }
+        }
+
+        private static Func<object, double> CompileDoubleMethodGetter(MethodInfo method)
+        {
+            if (method == null)
+                return null;
+            try
+            {
+                ParameterExpression p = Expression.Parameter(typeof(object), "o");
+                MethodCallExpression call = Expression.Call(Expression.Convert(p, method.DeclaringType), method);
+                Expression toDouble = method.ReturnType == typeof(double) ? (Expression)call : Expression.Convert(call, typeof(double));
+                return Expression.Lambda<Func<object, double>>(toDouble, p).Compile();
+            }
+            catch
+            {
+                return o => Convert.ToDouble(method.Invoke(o, null));
+            }
+        }
+
+        private static PropAccessor Accessor(Type t)
+        {
+            if (types.TryGetValue(t, out PropAccessor acc))
+                return acc;
             const BindingFlags all = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            FieldInfo thrust = null, diam = null, solver = null;
-            MethodInfo getDiam = null;
             if (t.Name == "ModuleEnginesAJEPropeller")
             {
-                thrust = t.GetField("propThrust", all);
-                diam = t.GetField("propDiam", all);
-                for (Type b = t; b != null && solver == null; b = b.BaseType)
-                    solver = b.GetField("solverProp", all | BindingFlags.DeclaredOnly);
-                getDiam = solver?.FieldType.GetMethod("GetDiameter", BindingFlags.Instance | BindingFlags.Public);
+                FieldInfo thrust = t.GetField("propThrust", all);
+                if (thrust != null)
+                {
+                    FieldInfo diam = t.GetField("propDiam", all);
+                    FieldInfo solver = null;
+                    for (Type b = t; b != null && solver == null; b = b.BaseType)
+                        solver = b.GetField("solverProp", all | BindingFlags.DeclaredOnly);
+                    MethodInfo getDiam = solver?.FieldType.GetMethod("GetDiameter", BindingFlags.Instance | BindingFlags.Public);
+                    acc = new PropAccessor
+                    {
+                        GetThrust = CompileDoubleFieldGetter(thrust),
+                        GetDiam = CompileDoubleFieldGetter(diam),
+                        GetSolver = CompileObjectFieldGetter(solver),
+                        GetSolverDiam = CompileDoubleMethodGetter(getDiam)
+                    };
+                }
             }
-            f = (thrust, diam, solver, getDiam);
-            types[t] = f;
-            return f;
+            types[t] = acc;
+            return acc;
         }
 
         /// <summary>

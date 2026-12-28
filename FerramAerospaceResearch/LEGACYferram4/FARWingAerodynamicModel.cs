@@ -2175,12 +2175,13 @@ namespace ferram4
              */
             else if (MachNumber > 1.4)
             {
-                double coefMult = 2 / (FARAeroUtil.CurrentAdiabaticIndex * MachNumber * MachNumber);
+                double gamma = FARAeroUtil.CurrentAdiabaticIndex;
+                double coefMult = 2 / (gamma * MachNumber * MachNumber);
 
                 double supersonicLENormalForceFactor = SupersonicWingBody(LiftEdgeFactor(beta, TanSweepLE, liftTanSweepLE) * SupersonicBodyStrip(),
                                                                           MachNumber, AoA, beta, beta_LiftTanSweepLE);
 
-                double normalForce = GetSupersonicPressureDifference(MachNumber, AoA, DetachmentSweepTan(TanSweepLE));
+                double normalForce = GetSupersonicPressureDifference(MachNumber, AoA, DetachmentSweepTan(TanSweepLE), gamma);
                 _scratch.FinalLiftSlope = coefMult * normalForce * supersonicLENormalForceFactor;
 
                 _scratch.Cl = _scratch.FinalLiftSlope * CosAoA * Math.Sign(AoA);
@@ -2224,7 +2225,8 @@ namespace ferram4
 
                 double M = MachNumber.Clamp(1.2, double.PositiveInfinity);
 
-                double coefMult = 2 / (FARAeroUtil.CurrentAdiabaticIndex * M * M);
+                double gamma = FARAeroUtil.CurrentAdiabaticIndex;
+                double coefMult = 2 / (gamma * M * M);
 
                 double supersonicLENormalForceFactor = SupersonicWingBody(LiftEdgeFactor(beta, TanSweepLE, liftTanSweepLE) * SupersonicBodyStrip(),
                                                                           M, AoA, beta, beta_LiftTanSweepLE);
@@ -2233,9 +2235,9 @@ namespace ferram4
                 //and the shock-expansion pressures fall 27 % short of it at 5 deg (38 % at 8) - the lift this blend takes
                 //for all of Mach 0.8-1.2 - where the leading-edge factor above is fitted to linear theory; from Mach 1.3 the
                 //shock-expansion pressures are the larger, as above Mach 1.4
-                double normalForce = GetSupersonicPressureDifference(M, AoA, DetachmentSweepTan(TanSweepLE));
+                double normalForce = GetSupersonicPressureDifference(M, AoA, DetachmentSweepTan(TanSweepLE), gamma);
                 if (FARDebugValues.supersonicWingLift)
-                    normalForce = Math.Max(normalForce, LinearSupersonicPressureDifference(M, AoA));
+                    normalForce = Math.Max(normalForce, LinearSupersonicPressureDifference(M, AoA, gamma));
 
                 double supersonicLiftSlope = coefMult * normalForce * supersonicLENormalForceFactor * supScale;
                 _scratch.FinalLiftSlope += supersonicLiftSlope;
@@ -2438,15 +2440,15 @@ namespace ferram4
         ///     pressure coefficients +-2 AoA / beta on its faces, by gamma M^2 / 2 - GetSupersonicPressureDifference's
         ///     units (its lift coefficient 4 AoA / beta by 2 / (gamma M^2)).
         /// </summary>
-        private static double LinearSupersonicPressureDifference(double M, double AoA)
+        private static double LinearSupersonicPressureDifference(double M, double AoA, double gamma)
         {
             double beta = Math.Sqrt(Math.Max(M * M - 1, 1e-4));
-            return FARAeroUtil.CurrentAdiabaticIndex * M * M * 2 * Math.Abs(AoA) / beta;
+            return gamma * M * M * 2 * Math.Abs(AoA) / beta;
         }
 
-        private static double GetSupersonicPressureDifference(double M, double AoA, double tanSweepLE = double.NaN)
+        private static double GetSupersonicPressureDifference(double M, double AoA, double tanSweepLE, double gamma)
         {
-            double maxSinBeta = FARAeroUtil.CalculateSinMaxShockAngle(M, FARAeroUtil.CurrentAdiabaticIndex);
+            double maxSinBeta = FARAeroUtil.CalculateSinMaxShockAngle(M, gamma);
             double minSinBeta = 1 / M;
 
             //In radians, Corresponds to ~2.8 degrees or approximately what you would get from a ~4.8% thick diamond airfoil
@@ -2459,26 +2461,26 @@ namespace ferram4
             double M1;
             //pressure ratio wrt to freestream pressure
             double p1 = angle1 >= 0
-                            ? ShockWaveCalculation(angle1, M, out M1, maxSinBeta, minSinBeta)
-                            : PMExpansionCalculation(Math.Abs(angle1), M, out M1);
+                            ? ShockWaveCalculation(angle1, M, out M1, maxSinBeta, minSinBeta, gamma)
+                            : PMExpansionCalculation(Math.Abs(angle1), M, out M1, gamma);
 
             //Region 2 is the upper surface behind the max thickness
-            double p2 = PMExpansionCalculation(2 * halfAngle, M1) * p1;
+            double p2 = PMExpansionCalculation(2 * halfAngle, M1, gamma) * p1;
 
             //Region 3 is the lower surface ahead of the max thickness
             double angle3 = halfAngle + AbsAoA;
             //pressure ratio wrt to freestream pressure
-            double p3 = ShockWaveCalculation(angle3, M, out double M3, maxSinBeta, minSinBeta);
+            double p3 = ShockWaveCalculation(angle3, M, out double M3, maxSinBeta, minSinBeta, gamma);
 
             //Region 4 is the lower surface behind the max thickness
-            double p4 = PMExpansionCalculation(2 * halfAngle, M3) * p3;
+            double p4 = PMExpansionCalculation(2 * halfAngle, M3, gamma) * p3;
 
             //past the leading edge shock's detachment, modified Newtonian on the lower surface (below)
-            double newtonian = DetachedLeadingEdgeShare(M, AbsAoA + halfAngle, tanSweepLE);
+            double newtonian = DetachedLeadingEdgeShare(M, AbsAoA + halfAngle, tanSweepLE, gamma);
             if (newtonian > 0)
             {
-                double q = 0.5 * FARAeroUtil.CurrentAdiabaticIndex * M * M;
-                double cpMax = (FARAeroUtil.RayleighPitotTubeStagPressure(M) - 1) / q;
+                double q = 0.5 * gamma * M * M;
+                double cpMax = (FARAeroUtil.RayleighPitotTubeStagPressure(M, gamma) - 1) / q;
                 double s3 = Math.Sin(angle3);
                 double s4 = Math.Sin(Math.Max(AbsAoA - halfAngle, 0));
                 p3 += newtonian * (1 + cpMax * s3 * s3 * q - p3);
@@ -2490,19 +2492,10 @@ namespace ferram4
             return pRatio;
         }
 
-        /// <summary>
-        ///     The share of a panel's lower surface past the detachment of its leading edge's shock, which takes modified
-        ///     Newtonian pressures (Cp max sin^2 of the surface's angle to the stream) for the two-dimensional wedge's, as
-        ///     hypersonic impact methods do (Gentry's HABP: tangent wedge while the shock is attached, Newtonian past):
-        ///     the oblique shock of a strip is a swept wing's only while the leading edge's is attached. In the plane
-        ///     normal to the edge the surface turns the flow through atan(tan(angle) / cos(sweep)) at the normal Mach
-        ///     M sqrt(sin^2 a + cos^2 a cos^2 sweep); faded in over the 5 deg before that Mach's maximum deflection, and
-        ///     over crossflow Mach 1 to 2 (Newtonian holds only hypersonic: a highly swept edge at Mach 3 and 5 deg has a
-        ///     subsonic normal Mach - the leading edge factor's). The orbiter's wings (45 deg edge) at Mach 20 detach
-        ///     between 30 and 40 deg, where the 2D pressures gave its panels a normal force of 0.95 on their area, its
-        ///     ADDB 0.75 on its planform (modified Newtonian 0.76). NaN sweep: none.
-        /// </summary>
-        internal static double DetachedLeadingEdgeShare(double M, double angle, double tanSweepLE)
+        internal static double DetachedLeadingEdgeShare(double M, double angle, double tanSweepLE) =>
+            DetachedLeadingEdgeShare(M, angle, tanSweepLE, FARAeroUtil.CurrentAdiabaticIndex);
+
+        internal static double DetachedLeadingEdgeShare(double M, double angle, double tanSweepLE, double gamma)
         {
             if (double.IsNaN(tanSweepLE) || angle <= 0)
                 return 0;
@@ -2515,7 +2508,7 @@ namespace ferram4
             double sinA = Math.Sin(angle), cosA = Math.Cos(angle);
             double normalMach = M * Math.Sqrt(sinA * sinA + cosA * cosA * cosSweep * cosSweep);
             double turn = Math.Atan(Math.Tan(Math.Min(angle, 1.5)) / cosSweep);
-            double maxTurn = MaxDeflection(normalMach, FARAeroUtil.CurrentAdiabaticIndex);
+            double maxTurn = MaxDeflection(normalMach, gamma);
             double detached = ((turn - maxTurn) / (5 * FARMathUtil.deg2rad) + 1).Clamp(0, 1);
             detached *= detached * (3 - 2 * detached);
             return detached * hypersonic;
@@ -2555,11 +2548,12 @@ namespace ferram4
             double inM,
             out double outM,
             double maxSinBeta,
-            double minSinBeta
+            double minSinBeta,
+            double gamma
         )
         {
             double sinBeta =
-                FARAeroUtil.CalculateSinWeakObliqueShockAngle(inM, FARAeroUtil.CurrentAdiabaticIndex, angle);
+                FARAeroUtil.CalculateSinWeakObliqueShockAngle(inM, gamma, angle);
             if (double.IsNaN(sinBeta))
                 sinBeta = maxSinBeta;
 
@@ -2578,22 +2572,22 @@ namespace ferram4
             //orbiter's lift from 0.87 to 1.10 of its ADDB's at Mach 20 and 40 deg
             if (FARDebugValues.newtonianDetachedWing)
             {
-                outM = FARAeroUtil.ObliqueShockDownstreamMach(inM, sinBeta);
+                outM = FARAeroUtil.ObliqueShockDownstreamMach(inM, sinBeta, gamma);
             }
             else
             {
                 double tanM = inM * Math.Sqrt((1 - sinBeta * sinBeta).Clamp(0, 1));
-                double normalOutM = FARAeroUtil.MachBehindShockCalc(normalInM);
+                double normalOutM = FARAeroUtil.MachBehindShockCalc(normalInM, gamma);
                 outM = Math.Sqrt(normalOutM * normalOutM + tanM * tanM);
             }
 
-            double pRatio = FARAeroUtil.PressureBehindShockCalc(normalInM);
+            double pRatio = FARAeroUtil.PressureBehindShockCalc(normalInM, gamma);
 
             return pRatio;
         }
 
         //Calculates pressure ratio due to turning a supersonic flow through a Prandtl-Meyer Expansion
-        private static double PMExpansionCalculation(double angle, double inM, out double outM)
+        private static double PMExpansionCalculation(double angle, double inM, out double outM, double gamma)
         {
             inM = inM.Clamp(1, double.PositiveInfinity);
             double nu1 = FARAeroUtil.PrandtlMeyerMachEval((float)inM);
@@ -2603,11 +2597,11 @@ namespace ferram4
                 nu2 = FARAeroUtil.maxPrandtlMeyerTurnAngle;
             outM = FARAeroUtil.PrandtlMeyerAngleEval((float)nu2);
 
-            return FARAeroUtil.StagnationPressureCalc(inM) / FARAeroUtil.StagnationPressureCalc(outM);
+            return FARAeroUtil.StagnationPressureCalc(inM, gamma) / FARAeroUtil.StagnationPressureCalc(outM, gamma);
         }
 
         //Calculates pressure ratio due to turning a supersonic flow through a Prandtl-Meyer Expansion
-        private static double PMExpansionCalculation(double angle, double inM)
+        private static double PMExpansionCalculation(double angle, double inM, double gamma)
         {
             inM = inM.Clamp(1, double.PositiveInfinity);
             double nu1 = FARAeroUtil.PrandtlMeyerMachEval((float)inM);
@@ -2617,7 +2611,7 @@ namespace ferram4
                 nu2 = FARAeroUtil.maxPrandtlMeyerTurnAngle;
             float outM = FARAeroUtil.PrandtlMeyerAngleEval((float)nu2);
 
-            return FARAeroUtil.StagnationPressureCalc(inM) / FARAeroUtil.StagnationPressureCalc(outM);
+            return FARAeroUtil.StagnationPressureCalc(inM, gamma) / FARAeroUtil.StagnationPressureCalc(outM, gamma);
         }
 
         //Short calculation for peak AoA for stalling
@@ -2756,7 +2750,22 @@ namespace ferram4
             double tau = (d / b).Clamp(0, 0.9);
             double kw = SlenderKWingBody(tau);
             double kbSlender = (1 + tau) * (1 + tau) - kw;
-            double kbPlanar = cr * cr * PlanarCarryover(beta * d / cr, afterbody / cr) / (beta * exposed);
+            double planarP = beta * d / cr;
+            double planarQ = afterbody / cr;
+            WingScratch sc = _scratch;
+            double planarVal;
+            if (planarP == sc.CachedPlanarP && planarQ == sc.CachedPlanarQ)
+            {
+                planarVal = sc.CachedPlanarVal;
+            }
+            else
+            {
+                planarVal = PlanarCarryover(planarP, planarQ);
+                sc.CachedPlanarP = planarP;
+                sc.CachedPlanarQ = planarQ;
+                sc.CachedPlanarVal = planarVal;
+            }
+            double kbPlanar = cr * cr * planarVal / (beta * exposed);
             // the interference raises the loading near the root, as the root panel's own edge loads it: a double delta's
             // glove, its edge far behind the Mach cone, carries a small part of 2-D (the orbiter's 81 deg glove 0.4 at
             // Mach 2), as the planar carry-over's root chord of 2-D loading does not

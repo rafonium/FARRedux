@@ -652,10 +652,13 @@ namespace FerramAerospaceResearch.FARAeroComponents
         ///     diameter): a finite circular cylinder's crossflow drag over the infinite one's, as Jorgensen tabulates it
         ///     (NASA TR R-474, 1977) - 0.53 at fineness 1, 0.66 at 8, 0.74 at 20, 0.83 at 40, to 1 for an infinite one
         /// </summary>
+        private static readonly double[] CrossflowFinenessTable = { 1, 2, 4, 8, 12, 16, 20, 28, 40 };
+        private static readonly double[] CrossflowEtaTable = { 0.53, 0.57, 0.61, 0.66, 0.69, 0.72, 0.74, 0.79, 0.83 };
+
         internal static double CrossflowEtaForFineness(double fineness)
         {
-            double[] f = { 1, 2, 4, 8, 12, 16, 20, 28, 40 };
-            double[] e = { 0.53, 0.57, 0.61, 0.66, 0.69, 0.72, 0.74, 0.79, 0.83 };
+            double[] f = CrossflowFinenessTable;
+            double[] e = CrossflowEtaTable;
             if (double.IsNaN(fineness) || fineness <= f[0])
                 return e[0];
             for (int i = 1; i < f.Length; i++)
@@ -698,7 +701,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             ///     The part-relative velocity of the part whose force is being computed
             /// </summary>
             /// <param name="pd">The part data for which to compute the local velocity</param>
-            Vector3 LocalVelocity(PartData pd);
+            Vector3 LocalVelocity(in PartData pd);
 
             /// <summary>
             ///     Apply a calculated force to a part.
@@ -707,7 +710,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             /// <param name="localVel">The local velocity of the part</param>
             /// <param name="forceVector">The calculated force vector to be applied to the part</param>
             /// <param name="torqueVector">The calculated torque vector to be applied to the part</param>
-            void ApplyForce(PartData pd, Vector3 localVel, Vector3 forceVector, Vector3 torqueVector);
+            void ApplyForce(in PartData pd, Vector3 localVel, Vector3 forceVector, Vector3 torqueVector);
         }
 
         private void CalculateAeroForces(
@@ -718,13 +721,62 @@ namespace FerramAerospaceResearch.FARAeroComponents
             IForceContext forceContext
         )
         {
-            //this will be the same for each part, so why recalc it multiple times?
+            int count = partData.Count;
+            if (count == 0)
+                return;
+
+            // Section-invariant values hoisted out of the per-PartData loop
             double skinFrictionForce = skinFrictionDrag * xForceSkinFriction.Evaluate(machNumber);
             double xForceAoA0 = xForcePressureAoA0.Evaluate(machNumber);
             double xForceAoA180 = xForcePressureAoA180.Evaluate(machNumber);
 
-            foreach (PartData data in partData)
+            bool slenderOn = hasSlenderBody && FARDebugValues.slenderBodyLift;
+            bool supBodyOn = slenderOn && FARDebugValues.supersonicBodyLift && hasSupersonicBody && machNumber > 1;
+            double supBodyDelta = supBodyOn ? SupersonicBodyLoadAt(machNumber) - slenderBodyNormalForce : 0;
+
+            bool newtonOn = hasNewton && FARDebugValues.newtonianBodyCrossflow;
+            bool faceNormalOn = FARDebugValues.crossflowFaceNormal;
+
+            double baseDragTotal = 0;
+            bool hasSubBase = subsonicBaseDrag != 0 && FARDebugValues.subsonicBaseDrag && machNumber < 1;
+            bool hasSupBase = baseArea > 0 && FARDebugValues.supersonicBases && machNumber > baseDragCriticalMach;
+            if (hasSubBase || hasSupBase)
             {
+                double fade = ((machNumber - baseDragCriticalMach) / Math.Max(1 - baseDragCriticalMach, 1e-3)).Clamp(0, 1);
+                double smoothFade = fade * fade * (3 - 2 * fade);
+                if (hasSubBase)
+                    baseDragTotal += PowerOffBaseDrag() * (1 - smoothFade);
+                if (hasSupBase)
+                    baseDragTotal += SupersonicBaseDrag(machNumber, smoothFade);
+            }
+
+            float momentFactorFwd, momentFactorBack;
+            if (machNumber > 6)
+            {
+                momentFactorFwd = hypersonicMomentForward;
+                momentFactorBack = hypersonicMomentBackward;
+            }
+            else if (machNumber < 0.6)
+            {
+                momentFactorFwd = 0.6f * hypersonicMomentBackward;
+                momentFactorBack = 0.6f * hypersonicMomentForward;
+            }
+            else
+            {
+                float tmp = -0.185185185f * machNumber + 1.11111111111f;
+                momentFactorFwd = tmp * hypersonicMomentBackward * 0.6f + (1 - tmp) * hypersonicMomentForward;
+                momentFactorBack = tmp * hypersonicMomentForward * 0.6f + (1 - tmp) * hypersonicMomentBackward;
+            }
+
+            //skin friction force times avg moment arm for vehicle
+            float rollDampingMoment = (float)(skinFrictionForce * 0.5 * diameter) * (0.75f + flatnessRatio * 0.25f);
+
+            long snapshotStamp = SimThreadContext.SnapshotStamp;
+            bool inSweep = SimThreadContext.InSweep;
+
+            for (int pi = 0; pi < count; pi++)
+            {
+                PartData data = partData[pi];
                 FARAeroPartModule aeroModule = data.aeroModule;
                 if (aeroModule is null)
                     continue;
@@ -732,7 +784,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 Vector3 xRefVector = data.xRefVectorPartSpace;
                 Vector3 nRefVector = data.nRefVectorPartSpace;
 
-                Vector3 velLocal = forceContext.LocalVelocity(data);
+                Vector3 velLocal = forceContext.LocalVelocity(in data);
                 // Rejects both negligible speed and invalid simulation cases
                 if (velLocal.sqrMagnitude.NearlyEqual(0.0f))
                     continue;
@@ -741,7 +793,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
                 //some transform issue here, needs investigation
                 velLocal += Vector3.Cross(data.centroidPartSpace, angVelLocal);
-                Vector3 velLocalNorm = velLocal.normalized;
+                float velLocalSqrMag = velLocal.sqrMagnitude;
+                Vector3 velLocalNorm = velLocalSqrMag > 1e-10f ? velLocal * (1f / Mathf.Sqrt(velLocalSqrMag)) : Vector3.zero;
 
                 Vector3 localNormalForceVec = Vector3.ProjectOnPlane(-velLocalNorm, xRefVector).normalized;
 
@@ -765,44 +818,24 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 //potential flow is not significant over the rear face of things
                 if (nForce < 0)
                     nForce = 0;
-                if (hasSlenderBody && FARDebugValues.slenderBodyLift)
+                if (slenderOn)
                 {
-                    //slender-body theory's, the narrowing afterbody's download too: with the nose's lift a couple, the
-                    //body's destabilizing (Munk) moment. It is the potential flow of a subsonic crossflow round the
-                    //body: once the crossflow is supersonic (crossflow Mach 1 to 2, as the wing's Newtonian blend) the
-                    //windward face of a closing afterbody is in the body's shadow and the lee side near vacuum, the
-                    //nose's lift the impact pressure the crossflow term below holds - FAR's own past it (the orbiter at
-                    //Mach 20 and 40 deg: its voxelized base took the body's centre 4 m forward, the nose's lift 1.5 m)
-                    //supersonic, the body past its nose lifts on (FARDebugValues.supersonicBodyLift, SupersonicBodyLoad)
-                    //(its data are slopes at a few degrees: faded out over crossflow Mach 0.5 to 1, where the crossflow term
-                    //below holds the body's lift past slender theory's, ahead of the hypersonic blend's)
-                    //about the section's axis with its tilt across the craft's plane of symmetry taken out (the
-                    //vehicle's axis for a craft without one): a section's axis follows its centroid line, which tilts
-                    //up to 10 deg at a tail where the voxels' centroids wander, and the tilt across the plane turned
-                    //the theory's large tail coefficients into side force (the Aeris 4A's yawing moment 2.7 % apart
-                    //either side in sideslip, its tail sections tilted 2-4 deg). The tilt in the plane stays: it can be
-                    //the body's camber (the XB-70's and F-104's supersonic lift and drag lost it on the vehicle's axis)
                     Vector3 axis = data.slenderAxisPartSpace;
                     double cosBody = Vector3.Dot(axis, velLocalNorm);
                     //from the cross product: 1 - cos^2 in float loses a small angle
                     double sinBody = Math.Min(Vector3.Cross(axis, velLocalNorm).magnitude, 1);
-                    //the crossflow's Mach number (the blends below) about that axis too: about the section's own, a
-                    //tail section tilted 10 deg aside brought the potential-flow force back sideways past Mach 6 at zero
-                    //AoA and sideslip
                     double slenderArea = slenderBodyNormalForce;
-                    if (FARDebugValues.supersonicBodyLift && hasSupersonicBody && machNumber > 1)
+                    if (supBodyOn)
                     {
                         double past = ((machNumber * sinBody - 0.5) / 0.5).Clamp(0, 1);
                         past *= past * (3 - 2 * past);
-                        slenderArea += (1 - past) * (SupersonicBodyLoadAt(machNumber) - slenderBodyNormalForce);
+                        slenderArea += (1 - past) * supBodyDelta;
                     }
                     double slender = slenderArea * Math.Sign(cosBody) * Math.Sqrt(0.5 + 0.5 * Math.Abs(cosBody)) *
                                      2 * sinBody * Math.Abs(cosBody);
                     double hypersonic = (machNumber * sinBody - 1).Clamp(0, 1);
                     hypersonic *= hypersonic * (3 - 2 * hypersonic);
                     Vector3 slenderDir = Vector3.ProjectOnPlane(-velLocalNorm, axis).normalized;
-                    //the flatness factor below by the slender force's own direction, not the section's crossflow (with
-                    //the section's axis tilted aside that turns from sideways at zero AoA to up at 8 deg)
                     float slenderFactor = Vector3.Dot(slenderDir, nRefVector);
                     slenderFactor *= slenderFactor;
                     slenderFactor = invFlatnessRatio * (1 - slenderFactor) + flatnessRatio * slenderFactor;
@@ -823,16 +856,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 Vector3 faceForce = Vector3.zero;
                 float crossFlowReynolds = reynoldsPerUnitLength * diameter * (float)sinAoA / normalForceFactor;
 
-                if (hasNewton && FARDebugValues.newtonianBodyCrossflow)
+                if (newtonOn)
                 {
-                    //viscous crossflow normal force on the face the crossflow meets (the air moves along
-                    //localNormalForceVec, onto the face on the other side), blended by how flat the body's own outline
-                    //is there (the wings left to the wing model): where it is flat (all of it, its Newtonian width its
-                    //breadth) a flat plate's coefficient on its breadth, the orbiter's belly; where it is round (its
-                    //Newtonian width 2/3 of its breadth) the cylinder's on the equivalent diameter with the flatness
-                    //factor along the face's axis, as before. The round share on the breadth instead took a fuselage's
-                    //side fairings (the X-15's, where its wings join) as crossflow area the wings already carry: the
-                    //X-15's body lift 30 % over flight at Mach 5.3-5.7 and 20-25 deg
                     float cx = Vector3.Dot(localNormalForceVec, data.sxPartSpace);
                     float cy = Vector3.Dot(localNormalForceVec, data.syPartSpace);
                     float nx = Vector3.Dot(data.sxPartSpace, nRefVector), ny = Vector3.Dot(data.syPartSpace, nRefVector);
@@ -843,13 +868,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                         crossFlowMach, Math.Sqrt(Math.Max(crossFlowMach * crossFlowMach - 1, 0.44)));
                     double eta = CrossflowFiniteLength(crossFlowMach);
                     nForce *= normalForceFactor;
-                    if (FARDebugValues.crossflowFaceNormal)
+                    if (faceNormalOn)
                     {
-                        //the flat share of each face along the face's normal once the crossflow is supersonic (its impact
-                        //pressure square to the face, Newtonian), the round share and a subsonic crossflow's along the
-                        //crossflow as a cylinder's (it separates round the edges as a bluff body's), faded over crossflow
-                        //Mach 0.8 to 1.2 as the finite length is: a flat belly met from below in sideslip pushes up, not
-                        //across
                         CrossflowOnFaceSplit(cx > 0 ? newtonXLo : newtonXHi, newtonBreadthY, cyl, plate,
                                              out double roundX, out double flatX, roundAreaX);
                         CrossflowOnFaceSplit(cy > 0 ? newtonYLo : newtonYHi, newtonBreadthX, cyl, plate,
@@ -889,68 +909,25 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 if (cosAoA > 0)
                 {
                     xForce += cosSqrAoA * xForceAoA0;
-                    //a base faces back along the vehicle's axis: its drag along it, by the flow's angle to it (a
-                    //section's own axis tilts up to 10 deg at a tail, with the voxels' centroids: the Kerbal 1's
-                    //engine base 10 deg off to one side, its side force 23 % apart either side in sideslip)
-                    double cosBase = Vector3.Dot(data.axisPartSpace, velLocalNorm);
-                    double cosSqrBase = cosBase > 0 ? cosBase * cosBase : 0;
-                    if (subsonicBaseDrag != 0 && FARDebugValues.subsonicBaseDrag && machNumber < 1)
+                    if (baseDragTotal != 0)
                     {
-                        double fade = ((machNumber - baseDragCriticalMach) / Math.Max(1 - baseDragCriticalMach, 1e-3)).Clamp(0, 1);
-                        baseForce += cosSqrBase * PowerOffBaseDrag() * (1 - fade * fade * (3 - 2 * fade));
-                    }
-                    if (baseArea > 0 && FARDebugValues.supersonicBases && machNumber > baseDragCriticalMach)
-                    {
-                        double fade = ((machNumber - baseDragCriticalMach) / Math.Max(1 - baseDragCriticalMach, 1e-3)).Clamp(0, 1);
-                        baseForce += cosSqrBase * SupersonicBaseDrag(machNumber, fade * fade * (3 - 2 * fade));
-                    }
-                    float momentFactor;
-                    if (machNumber > 6)
-                    {
-                        momentFactor = hypersonicMomentForward;
-                    }
-                    else if (machNumber < 0.6)
-                    {
-                        momentFactor = 0.6f * hypersonicMomentBackward;
-                    }
-                    else
-                    {
-                        float tmp = -0.185185185f * machNumber + 1.11111111111f;
-                        momentFactor = tmp * hypersonicMomentBackward * 0.6f + (1 - tmp) * hypersonicMomentForward;
+                        double cosBase = Vector3.Dot(data.axisPartSpace, velLocalNorm);
+                        if (cosBase > 0)
+                            baseForce += cosBase * cosBase * baseDragTotal;
                     }
 
-                    moment *= momentFactor;
-                    dampingMoment *= momentFactor;
+                    moment *= momentFactorFwd;
+                    dampingMoment *= momentFactorFwd;
                 }
                 else
                 {
                     xForce += cosSqrAoA * xForceAoA180;
-                    //negative to deal with the ref vector facing the opposite direction, causing the moment vector to point in the opposite direction
-                    float momentFactor;
-                    if (machNumber > 6)
-                    {
-                        momentFactor = hypersonicMomentBackward;
-                    }
-                    else if (machNumber < 0.6)
-                    {
-                        momentFactor = 0.6f * hypersonicMomentForward;
-                    }
-                    else
-                    {
-                        float tmp = -0.185185185f * machNumber + 1.11111111111f;
-                        momentFactor = tmp * hypersonicMomentForward * 0.6f + (1 - tmp) * hypersonicMomentBackward;
-                    }
-
-                    moment *= momentFactor;
-                    dampingMoment *= momentFactor;
+                    moment *= momentFactorBack;
+                    dampingMoment *= momentFactorBack;
                 }
 
                 moment /= normalForceFactor;
                 dampingMoment = Math.Abs(dampingMoment) * 0.1f;
-                //skin friction force times avg moment arm for vehicle
-                float rollDampingMoment = (float)(skinFrictionForce * 0.5 * diameter);
-                //this is just an approximation for now
-                rollDampingMoment *= 0.75f + flatnessRatio * 0.25f;
 
                 Vector3 forceVector = (float)xForce * xRefVector + (float)nForce * localNormalForceVec + faceForce +
                                       slenderForce + (float)baseForce * data.axisPartSpace;
@@ -961,24 +938,21 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 Vector3 axialAngLocalVel = Vector3.Dot(xRefVector, angVelLocal) * xRefVector;
                 Vector3 nonAxialAngLocalVel = angVelLocal - axialAngLocalVel;
 
-                if (velLocal.sqrMagnitude > 0.001f)
-                    torqueVector -= dampingMoment * nonAxialAngLocalVel +
-                                    axialAngLocalVel *
-                                    (rollDampingMoment * axialAngLocalVel.magnitude) /
-                                    velLocal.sqrMagnitude;
-                else
-                    torqueVector -= dampingMoment * nonAxialAngLocalVel +
-                                    axialAngLocalVel * (rollDampingMoment * axialAngLocalVel.magnitude) / 0.001f;
+                float velDenom = velLocalSqrMag > 0.001f ? velLocalSqrMag : 0.001f;
+                torqueVector -= dampingMoment * nonAxialAngLocalVel +
+                                axialAngLocalVel *
+                                (rollDampingMoment * axialAngLocalVel.magnitude) /
+                                velDenom;
 
                 // Another mod's delegate, called with the live part. A snapshot prediction takes the one the part had
                 // at capture (a snapshot with one predicts on the main thread only); a sweep worker none
                 // (BeginParallelSweep refuses a vessel that has one; this covers one set while the sweep runs).
                 Func<Part, Vector3, Vector3> forceModifier = aeroModule.AeroForceModifier;
-                if (SimThreadContext.SnapshotStamp != 0)
+                if (snapshotStamp != 0)
                     forceModifier = aeroModule.TryGetSnapshotState(out FARAeroPartModule.SnapshotState captured)
                                         ? captured.ForceModifier
                                         : null;
-                else if (SimThreadContext.InSweep)
+                else if (inSweep)
                     forceModifier = null;
                 if (forceModifier is not null)
                 {
@@ -1003,7 +977,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 forceVector *= data.dragFactor;
                 torqueVector *= data.dragFactor;
 
-                forceContext.ApplyForce(data, velLocal, forceVector, torqueVector);
+                forceContext.ApplyForce(in data, velLocal, forceVector, torqueVector);
             }
         }
 

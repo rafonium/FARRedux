@@ -293,6 +293,40 @@ namespace FerramAerospaceResearch.UnitTests
                 sink += hits;
             });
 
+            // 10. WingAerodynamicCenter transonic evaluation (50,000 calls)
+            Measure("WingAC_Transonic_50k", 2, 10, () =>
+            {
+                double acc = 0;
+                for (int i = 0; i < 50000; i++)
+                {
+                    double mach = 0.65 + (i & 63) * 0.011;
+                    acc += WingAerodynamicCenter.FractionOfMac(mach, 3.2, 0.45, 0.35, 0.045);
+                }
+                sink += acc;
+            });
+
+            // 11. SimThreadContext BeginPrediction/EndPrediction pooling (100,000 cycles)
+            Thread savedMain2 = MainThread.Thread;
+            mainThreadProp.SetValue(null, Thread.CurrentThread);
+            try
+            {
+                Measure("SimThreadContext_PredictCycle_100k", 2, 10, () =>
+                {
+                    double acc = 0;
+                    for (int i = 0; i < 100000; i++)
+                    {
+                        SimThreadContext.PredictionCall c = SimThreadContext.BeginPrediction(new Vector3d(300, 0, 0));
+                        acc += c.Velocity.x;
+                        SimThreadContext.EndPrediction(c);
+                    }
+                    sink += acc;
+                });
+            }
+            finally
+            {
+                mainThreadProp.SetValue(null, savedMain2);
+            }
+
             Assert.False(double.IsNaN(sink) || double.IsInfinity(sink));
         }
     }

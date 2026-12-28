@@ -337,21 +337,51 @@ namespace ferram4
                 this.zHi = zHi;
             }
 
-            public double At(double atX, double atZ)
+            public unsafe double At(double atX, double atZ)
             {
-                var col = new double[z.Length];
-                for (int k = 0; k < z.Length; k++)
+                int zLen = z.Length;
+                double* col = stackalloc double[zLen];
+                for (int k = 0; k < zLen; k++)
                 {
-                    col[k] = Interp(x, rows[k], atX, xLo, xHi);
+                    double val = Interp(x, rows[k], atX, xLo, xHi);
                     if (cap && atX < x[0])
-                        col[k] = col[k].Clamp(0, Math.Max(rows[k][0], 0));
+                        val = val.Clamp(0, Math.Max(rows[k][0], 0));
+                    col[k] = val;
                 }
 
                 double v = Interp(z, col, atZ, zLo, zHi);
-                if (cap && atZ > z[z.Length - 1])
-                    v = v.Clamp(0, Math.Max(col[z.Length - 1], 0));
+                if (cap && atZ > z[zLen - 1])
+                    v = v.Clamp(0, Math.Max(col[zLen - 1], 0));
                 return v;
             }
+        }
+
+        private static unsafe double Interp(double[] xs, double* ys, double at, int lo, int hi)
+        {
+            int n = xs.Length;
+            if (at < xs[0])
+            {
+                if (lo == 0)
+                    return ys[0];
+                if (lo > 1 && n > 2)
+                    return Parabola(xs[0], xs[1], xs[2], ys[0], ys[1], ys[2], at);
+                return ys[0] + (at - xs[0]) / (xs[1] - xs[0]) * (ys[1] - ys[0]);
+            }
+
+            if (at > xs[n - 1])
+            {
+                if (hi == 0)
+                    return ys[n - 1];
+                if (hi > 1 && n > 2)
+                    return Parabola(xs[n - 3], xs[n - 2], xs[n - 1], ys[n - 3], ys[n - 2], ys[n - 1], at);
+                return ys[n - 1] + (at - xs[n - 1]) / (xs[n - 1] - xs[n - 2]) * (ys[n - 1] - ys[n - 2]);
+            }
+
+            int i = 0;
+            while (i < n - 2 && at > xs[i + 1])
+                i++;
+            double span = xs[i + 1] - xs[i];
+            return span > 0 ? ys[i] + (at - xs[i]) / span * (ys[i + 1] - ys[i]) : ys[i];
         }
 
         private static double Interp(double[] xs, double[] ys, double at, int lo, int hi)

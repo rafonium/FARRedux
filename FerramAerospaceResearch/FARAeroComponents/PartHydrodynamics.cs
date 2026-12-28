@@ -1856,6 +1856,16 @@ namespace FerramAerospaceResearch.FARAeroComponents
         // in this recompute (null: look every time)
         private const int SeaRays = 2, OpenSurfaceRays = 3;
 
+        private static readonly float[] OpenRayCos =
+        {
+            1f, 0.70710678f, 0f, -0.70710678f, -1f, -0.70710678f, 0f, 0.70710678f
+        };
+
+        private static readonly float[] OpenRaySin =
+        {
+            0f, 0.70710678f, 1f, 0.70710678f, 0f, -0.70710678f, -1f, -0.70710678f
+        };
+
         private static bool SeaReaches(TriangleBvh bvh, Vector3 a, Vector3 e1, Vector3 e2, int self, Vector3 up, float level, out bool surfaced,
                                        float[] reach, int face, Dictionary<long, bool> memo)
         {
@@ -1869,9 +1879,17 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 // its middle out of the water: from near its deepest corner (the part of it under; a big face across the
                 // waterline, an open boat's floor as it planes, was all wet for its middle in the air)
                 Vector3 deep = a;
-                foreach (Vector3 c in new[] { a + e1, a + e2 })
-                    if (Vector3.Dot(c, up) < Vector3.Dot(deep, up))
-                        deep = c;
+                float deepDot = Vector3.Dot(deep, up);
+                Vector3 c1 = a + e1;
+                float c1Dot = Vector3.Dot(c1, up);
+                if (c1Dot < deepDot)
+                {
+                    deep = c1;
+                    deepDot = c1Dot;
+                }
+                Vector3 c2 = a + e2;
+                if (Vector3.Dot(c2, up) < deepDot)
+                    deep = c2;
                 o = Vector3.Lerp(o - nn * 1e-3f, deep, 0.8f) + nn * 1e-3f;
                 depth = level - Vector3.Dot(o, up);
                 if (depth <= 0)
@@ -1926,10 +1944,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     int open = 0;
                     for (int k = 0; k < 8 && open < OpenSurfaceRays; k++)
                     {
-                        float az = k * Mathf.PI / 4;
                         ProfileDryOpenRays++;
                         dryWork++;
-                        if (!bvh.AnyHit(q, l1 * Mathf.Cos(az) + l2 * Mathf.Sin(az), -1))
+                        if (!bvh.AnyHit(q, l1 * OpenRayCos[k] + l2 * OpenRaySin[k], -1))
                             open++;
                     }
                     if (memo != null)

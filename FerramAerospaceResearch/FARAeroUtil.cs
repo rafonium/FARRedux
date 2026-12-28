@@ -59,6 +59,9 @@ namespace FerramAerospaceResearch
 
         //Standard Reynolds number for transition from laminar to turbulent flow
         private const double TRANSITION_REYNOLDS_NUMBER = 5e5;
+        private static readonly double TRANSITION_LAMINAR_CF = 1.328 / Math.Sqrt(TRANSITION_REYNOLDS_NUMBER);
+        private static readonly double TRANSITION_TURB_CF_SCHLICHTING = 0.455 / Math.Pow(Math.Log10(TRANSITION_REYNOLDS_NUMBER), 2.58);
+        private static readonly double TRANSITION_TURB_CF_PRANDTL = 0.074 / Math.Pow(TRANSITION_REYNOLDS_NUMBER, 0.2);
 
         //Multiplier to skin friction due to surface roughness; approximately an 8% increase in drag
         private const double ROUGHNESS_SKIN_FRICTION_MULTIPLIER = 1.08;
@@ -135,6 +138,9 @@ namespace FerramAerospaceResearch
                 double? sweep = SimAdiabaticIndexOverride;
                 if (sweep.HasValue && SimThreadContext.InSweep)
                     return sweep.Value;
+
+                if (!FARAtmosphere.IsAdiabaticIndexCustom)
+                    return CurrentBody.atmosphereAdiabaticIndex;
 
                 double ut = Planetarium.fetch.time;
                 if (HighLogic.LoadedSceneIsEditor)
@@ -368,10 +374,11 @@ namespace FerramAerospaceResearch
         //     return value;
         // }
 
-        public static double StagnationPressureCalc(double M)
-        {
-            double gamma = CurrentAdiabaticIndex;
+        public static double StagnationPressureCalc(double M) =>
+            StagnationPressureCalc(M, CurrentAdiabaticIndex);
 
+        internal static double StagnationPressureCalc(double M, double gamma)
+        {
             double ratio = M * M;
             ratio *= gamma - 1;
             ratio *= 0.5;
@@ -381,12 +388,14 @@ namespace FerramAerospaceResearch
             return ratio;
         }
 
-        public static double RayleighPitotTubeStagPressure(double M)
+        public static double RayleighPitotTubeStagPressure(double M) =>
+            RayleighPitotTubeStagPressure(M, CurrentAdiabaticIndex);
+
+        internal static double RayleighPitotTubeStagPressure(double M, double gamma)
         {
             if (M <= 1)
-                return StagnationPressureCalc(M);
+                return StagnationPressureCalc(M, gamma);
 
-            double gamma = CurrentAdiabaticIndex;
             //Rayleigh Pitot Tube Formula; gives max stagnation pressure behind shock
             double value = (gamma + 1) * M;
             value *= value;
@@ -399,10 +408,11 @@ namespace FerramAerospaceResearch
             return value;
         }
 
-        public static double PressureBehindShockCalc(double M)
-        {
-            double gamma = CurrentAdiabaticIndex;
+        public static double PressureBehindShockCalc(double M) =>
+            PressureBehindShockCalc(M, CurrentAdiabaticIndex);
 
+        internal static double PressureBehindShockCalc(double M, double gamma)
+        {
             double ratio = M * M;
             ratio *= 2 * gamma;
             ratio -= gamma - 1;
@@ -411,10 +421,11 @@ namespace FerramAerospaceResearch
             return ratio;
         }
 
-        public static double MachBehindShockCalc(double M)
-        {
-            double gamma = CurrentAdiabaticIndex;
+        public static double MachBehindShockCalc(double M) =>
+            MachBehindShockCalc(M, CurrentAdiabaticIndex);
 
+        internal static double MachBehindShockCalc(double M, double gamma)
+        {
             double ratio = gamma - 1;
             ratio *= M * M;
             ratio += 2;
@@ -430,13 +441,17 @@ namespace FerramAerospaceResearch
         ///     velocity goes through the shock unchanged, not its Mach number: the gas behind is hotter (at Mach 20 a
         ///     43 deg turn leaves Mach 1.8, not the 10 of the upstream tangential Mach).
         /// </summary>
-        public static double ObliqueShockDownstreamMach(double M, double sinBeta)
+        public static double ObliqueShockDownstreamMach(double M, double sinBeta) =>
+            ObliqueShockDownstreamMach(M, sinBeta, CurrentAdiabaticIndex);
+
+        internal static double ObliqueShockDownstreamMach(double M, double sinBeta, double gamma)
         {
-            double gamma = CurrentAdiabaticIndex;
-            double beta = Math.Asin(sinBeta.Clamp(1 / Math.Max(M, 1), 1));
-            double m2s2 = M * M * Math.Sin(beta) * Math.Sin(beta);
-            double normalOutM = MachBehindShockCalc(Math.Sqrt(Math.Max(m2s2, 1)));
-            double theta = Math.Atan(2 / Math.Tan(beta) * Math.Max(m2s2 - 1, 0) / (M * M * (gamma + Math.Cos(2 * beta)) + 2));
+            double clampedSin = sinBeta.Clamp(1 / Math.Max(M, 1), 1);
+            double beta = Math.Asin(clampedSin);
+            double m2 = M * M;
+            double m2s2 = m2 * clampedSin * clampedSin;
+            double normalOutM = MachBehindShockCalc(Math.Sqrt(Math.Max(m2s2, 1)), gamma);
+            double theta = Math.Atan(2 / Math.Tan(beta) * Math.Max(m2s2 - 1, 0) / (m2 * (gamma + Math.Cos(2 * beta)) + 2));
             return normalOutM / Math.Max(Math.Sin(beta - theta), 1e-6);
         }
 
@@ -731,8 +746,10 @@ namespace FerramAerospaceResearch
 
             double transitionFraction = TRANSITION_REYNOLDS_NUMBER / reynoldsNumber;
 
-            double laminarCf = 1.328 / Math.Sqrt(TRANSITION_REYNOLDS_NUMBER);
-            double turbulentCfInLaminar = TurbulentCf(TRANSITION_REYNOLDS_NUMBER);
+            double laminarCf = TRANSITION_LAMINAR_CF;
+            double turbulentCfInLaminar = FARDebugValues.schlichtingFriction
+                                              ? TRANSITION_TURB_CF_SCHLICHTING
+                                              : TRANSITION_TURB_CF_PRANDTL;
             double turbulentCf = TurbulentCf(reynoldsNumber);
 
             // the compressibility factor (FARDebugValues.wettedFriction) on the turbulent share only: the laminar run is

@@ -103,6 +103,15 @@ namespace ferram4
         private static SlotPool sweepPool = new SlotPool(1, 1);
         // Other threads' prediction slots: all of PredictionSlots but the main thread's.
         private static readonly SlotPool predictionPool = new SlotPool(MaxSlots - PredictionSlots, PredictionSlots - 1);
+        private static readonly PredictionCall[] slotCalls = CreateSlotCalls();
+
+        private static PredictionCall[] CreateSlotCalls()
+        {
+            var arr = new PredictionCall[MaxSlots];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new PredictionCall();
+            return arr;
+        }
 
         private static long lastStamp;
 
@@ -183,15 +192,18 @@ namespace ferram4
                 s = predictionPool.Take();
             }
 
-            var call = new PredictionCall
-            {
-                Velocity = velocity,
-                Slot = s,
-                OnMainThreadSlot = mainSlot,
-                PreviousSlot = slot,
-                PreviousHeldFrom = heldFrom,
-                Previous = prediction
-            };
+            PredictionCall call = slotCalls[s];
+            call.Velocity = velocity;
+            call.ExternalTemperature = null;
+            call.AdiabaticIndex = null;
+            call.VesselAdiabaticIndex = null;
+            call.BodyData = null;
+            call.Stamp = 0;
+            call.Slot = s;
+            call.OnMainThreadSlot = mainSlot;
+            call.PreviousSlot = slot;
+            call.PreviousHeldFrom = heldFrom;
+            call.Previous = prediction;
             slot = s;
             heldFrom = null;
             prediction = call;
@@ -201,13 +213,17 @@ namespace ferram4
         /// <summary>Puts the calling thread back on the slot it had before <see cref="BeginPrediction"/>.</summary>
         public static void EndPrediction(PredictionCall call)
         {
+            int s = call.Slot;
+            bool onMain = call.OnMainThreadSlot;
             slot = call.PreviousSlot;
             heldFrom = call.PreviousHeldFrom;
             prediction = call.Previous;
-            if (call.OnMainThreadSlot)
+            call.Previous = null;
+            call.PreviousHeldFrom = null;
+            if (onMain)
                 mainThreadSlotInUse = false;
             else
-                predictionPool.Give(call.Slot);
+                predictionPool.Give(s);
         }
 
         /// <summary>The calling thread's current slot; 0 when it holds none (serial contexts).</summary>

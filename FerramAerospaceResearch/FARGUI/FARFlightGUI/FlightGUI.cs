@@ -69,7 +69,7 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
         private static Rect heatmapGuiRect;
         private static IButton blizzyFlightGUIButton;
         private static int activeFlightGUICount;
-        private static int frameCountForSaving;
+        private int frameCountForSaving;
         public static Dictionary<Vessel, FlightGUI> vesselFlightGUI;
 
         internal static GUIStyle boxStyle;
@@ -256,7 +256,10 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
 
         private void Update()
         {
-            FlightGUIDrawer.SetGUIActive(this, vessel == FlightGlobals.ActiveVessel && showGUI && showAllGUI);
+            bool isActive = vessel == FlightGlobals.ActiveVessel;
+            FlightGUIDrawer.SetGUIActive(this, isActive && showGUI && showAllGUI);
+            if (!isActive)
+                return;
             if (frameCountForSaving >= 120)
             {
                 SaveActiveData();

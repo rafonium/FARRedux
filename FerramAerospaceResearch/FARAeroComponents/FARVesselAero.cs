@@ -300,7 +300,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
         {
             float atmDensity = (float)vessel.atmDensity;
 
-            if (atmDensity <= 0)
+            if (atmDensity <= 0 || vessel.packed)
             {
                 MachNumber = 0;
                 ReynoldsNumber = 0;
@@ -336,7 +336,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                                       pseudoKnudsenNumber,
                                                       skinFrictionDragCoefficient);
 
-            _vesselIntakeRamDrag.ApplyIntakeRamDrag((float)MachNumber, vessel.srf_velocity.normalized);
+            if (_vesselIntakeRamDrag.HasIntakes)
+                _vesselIntakeRamDrag.ApplyIntakeRamDrag((float)MachNumber, vessel.srf_velocity.normalized);
 
             long wt0 = System.Diagnostics.Stopwatch.GetTimestamp();
             foreach (FARAeroPartModule m in _currentAeroModules)
@@ -344,21 +345,34 @@ namespace FerramAerospaceResearch.FARAeroComponents
             // the water: the wet parts' hulls, once all of them are in
             _hydrodynamics.Solve(vessel);
             if (FARDebugValues.hydrodynamics)
-                _hydrodynamics.Crush(vessel);
-            foreach (FARAeroPartModule m in _currentAeroModules)
-                if (FARDebugValues.hydrodynamics && m.part.submergedPortion > 0 && m.Hydrodynamics != null)
-                    m.worldSpaceHydroForce = m.Hydrodynamics.LastForce;
-            // the water tearing parts off (gear legs, engine pods): decoupled once every part's check is done
-            if (FARDebugValues.hydrodynamics && FARDebugValues.allowStructuralFailures && !CheatOptions.UnbreakableJoints && !vessel.packed)
             {
-                List<FARAeroPartModule> torn = null;
-                foreach (FARAeroPartModule m in _currentAeroModules)
-                    if (m.WaterTearsOff(TimeWarp.fixedDeltaTime))
-                        (torn ??= new List<FARAeroPartModule>()).Add(m);
-                if (torn != null)
-                    foreach (FARAeroPartModule m in torn)
-                        if (m != null && m.part != null)
-                            m.TearOffByWater();
+                _hydrodynamics.Crush(vessel);
+                for (int i = 0; i < _currentAeroModules.Count; i++)
+                {
+                    FARAeroPartModule m = _currentAeroModules[i];
+                    if (m.part.submergedPortion > 0 && m.Hydrodynamics != null)
+                        m.worldSpaceHydroForce = m.Hydrodynamics.LastForce;
+                }
+
+                // the water tearing parts off (gear legs, engine pods): decoupled once every part's check is done
+                if (FARDebugValues.allowStructuralFailures && !CheatOptions.UnbreakableJoints && !vessel.packed)
+                {
+                    List<FARAeroPartModule> torn = null;
+                    double dt = TimeWarp.fixedDeltaTime;
+                    for (int i = 0; i < _currentAeroModules.Count; i++)
+                    {
+                        FARAeroPartModule m = _currentAeroModules[i];
+                        if ((m.part.submergedPortion > 0 || m.WaterDragSmoothed > 0) && m.WaterTearsOff(dt))
+                            (torn ??= new List<FARAeroPartModule>()).Add(m);
+                    }
+                    if (torn != null)
+                        for (int i = 0; i < torn.Count; i++)
+                        {
+                            FARAeroPartModule m = torn[i];
+                            if (m != null && m.part != null)
+                                m.TearOffByWater();
+                        }
+                }
             }
             PartHydrodynamics.ProfileVesselWaterTicks += System.Diagnostics.Stopwatch.GetTimestamp() - wt0;
             PartHydrodynamics.ProfileVesselSteps++;
@@ -380,6 +394,26 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private static bool loggedOffMainThread;
         private static bool loggedNoSlot;
+
+        private static readonly FARCenterQuery[] slotCenters = CreateSlotCenters();
+
+        private static FARCenterQuery[] CreateSlotCenters()
+        {
+            var arr = new FARCenterQuery[SimThreadContext.MaxSlots];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new FARCenterQuery();
+            return arr;
+        }
+
+        private static readonly WingSolve[] slotSolves = CreateSlotSolves();
+
+        private static WingSolve[] CreateSlotSolves()
+        {
+            var arr = new WingSolve[SimThreadContext.MaxSlots];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new WingSolve();
+            return arr;
+        }
 
         public void SimulateAeroPropertiesAt(
             out Vector3 aeroForce,
@@ -421,8 +455,6 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 aeroTorque = memo.Torque;
                 return;
             }
-
-            var center = new FARCenterQuery();
 
             //Calculate main gas properties (the game's temperature at the point, so the density is the game's)
             GasProperties properties =
@@ -473,6 +505,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     return;
                 }
 
+                FARCenterQuery center = slotCenters[SimThreadContext.Slot];
+                center.ClearAll();
                 try
                 {
                     call.ExternalTemperature =
@@ -491,15 +525,19 @@ namespace FerramAerospaceResearch.FARAeroComponents
                     // The flight path adds intake ram drag after the sections; without it the prediction's drag was low
                     // by the whole ram drag, which grows toward Mach 1 (5-7% of an Aeris 4A's drag below 20 km).
                     _vesselIntakeRamDrag?.SimulateIntakeRamDrag(machNumber, velocityWorldVector, (float)properties.Density, center);
+                    aeroForce = center.force;
+                    aeroTorque = center.TorqueAt(vessel.CoM);
                 }
                 finally
                 {
                     SimThreadContext.EndPrediction(call);
                 }
             }
-
-            aeroForce = center.force;
-            aeroTorque = center.TorqueAt(vessel.CoM);
+            else
+            {
+                aeroForce = Vector3.zero;
+                aeroTorque = Vector3.zero;
+            }
 
             lock (lastSimResultsLock)
                 lastSimResults = new CachedSimResults(velocityWorldVector, position, ut, aeroForce, aeroTorque,
@@ -526,44 +564,52 @@ namespace FerramAerospaceResearch.FARAeroComponents
             // prediction state is reset here. From a snapshot the wings are the captured ones (C# references,
             // reset and given their captured state beforehand), and no Unity call is made.
             int n = wings.Count;
-            if (live)
-                foreach (FARWingAerodynamicModel w in wings)
-                    w?.BeginPredictionState();
-
-            var offsets = new int[n + 1];
-            for (int i = 0; i < n; i++)
-                offsets[i + 1] = offsets[i] + (IsMissing(wings[i], live) ? 0 : wings[i].PredictionStateLength);
-            var solve = new WingSolve(wings, live, offsets, velocity, machNumber, density);
-            if (!VerifyPasses)
-            {
-                solve.Run(false);
-                solve.AddForces(center);
+            if (n == 0)
                 return;
-            }
+            if (live)
+                for (int i = 0; i < n; i++)
+                    wings[i]?.BeginPredictionState();
 
-            // FAR_VERIFY_PASSES: the same solve again calling every wing in every pass, from the same start, and the two
-            // compared bit for bit (forces, points and every wing's end state); the selective answer is the one used
-            double[] start = solve.Snapshot();
-            solve.Run(false);
-            double[] selective = solve.Snapshot();
-            int calls = solve.Calls;
-            var check = new WingSolve(wings, live, offsets, velocity, machNumber, density);
-            check.Load(start);
-            check.Run(true);
-            bool same = SameBits(selective, check.Snapshot(), 0, selective.Length) && solve.SameForces(check);
-            check.Load(selective);
-            solve.AddForces(center);
-            lock (VerifyLock)
+            WingSolve solve = slotSolves[SimThreadContext.Slot];
+            try
             {
-                verifyCount++;
-                verifyCalls += calls;
-                verifyFullCalls += check.Calls;
-                if (!same)
-                    verifyMismatches++;
-                if (!same || verifyCount % 100 == 0)
-                    FARLogger.Info($"Prediction pass check: {verifyCount} predictions, {verifyMismatches} differ; wing calls " +
-                                   $"{verifyCalls} selective, {verifyFullCalls} calling every wing" +
-                                   (same ? "" : $" (this one differs, {n} wings)"));
+                solve.Prepare(wings, live, velocity, machNumber, density);
+                if (!VerifyPasses)
+                {
+                    solve.Run(false);
+                    solve.AddForces(center);
+                    return;
+                }
+
+                // FAR_VERIFY_PASSES: the same solve again calling every wing in every pass, from the same start, and the two
+                // compared bit for bit (forces, points and every wing's end state); the selective answer is the one used
+                double[] start = solve.Snapshot();
+                solve.Run(false);
+                double[] selective = solve.Snapshot();
+                int calls = solve.Calls;
+                var check = new WingSolve();
+                check.Prepare(wings, live, velocity, machNumber, density);
+                check.Load(start);
+                check.Run(true);
+                bool same = SameBits(selective, check.Snapshot(), 0, selective.Length) && solve.SameForces(check);
+                check.Load(selective);
+                solve.AddForces(center);
+                lock (VerifyLock)
+                {
+                    verifyCount++;
+                    verifyCalls += calls;
+                    verifyFullCalls += check.Calls;
+                    if (!same)
+                        verifyMismatches++;
+                    if (!same || verifyCount % 100 == 0)
+                        FARLogger.Info($"Prediction pass check: {verifyCount} predictions, {verifyMismatches} differ; wing calls " +
+                                       $"{verifyCalls} selective, {verifyFullCalls} calling every wing" +
+                                       (same ? "" : $" (this one differs, {n} wings)"));
+                }
+            }
+            finally
+            {
+                solve.ClearRefs();
             }
         }
 
@@ -581,53 +627,96 @@ namespace FerramAerospaceResearch.FARAeroComponents
         /// </summary>
         private sealed class WingSolve
         {
-            private readonly IList<FARWingAerodynamicModel> wings;
-            private readonly bool live;
-            private readonly int[] offsets;
-            private readonly Vector3 velocity;
-            private readonly float machNumber;
-            private readonly double density;
-            private readonly int n;
-            private readonly bool[] skip;
-            // each wing's sources by index; null: one is outside the list (no record of it), so always call the wing
-            private readonly int[][] sources;
-            private readonly double[] state, fresh, last;
-            private readonly Vector3d[] forces, points;
-            private readonly bool[] took;
+            private IList<FARWingAerodynamicModel> wings;
+            private bool live;
+            private int[] offsets = Array.Empty<int>();
+            private Vector3 velocity;
+            private float machNumber;
+            private double density;
+            private int n;
+            private int totalStateLen;
+            private bool[] skip = Array.Empty<bool>();
+            // each wing's sources stored in a flat grow-only buffer; sourceLen[i] < 0 means unknown source outside list
+            private int[] sourceStart = Array.Empty<int>();
+            private int[] sourceLen = Array.Empty<int>();
+            private readonly List<int> sourceFlat = new List<int>();
+            private double[] state = Array.Empty<double>(), fresh = Array.Empty<double>(), last = Array.Empty<double>();
+            private Vector3d[] forces = Array.Empty<Vector3d>(), points = Array.Empty<Vector3d>();
+            private bool[] took = Array.Empty<bool>(), prevBuf = Array.Empty<bool>(), nowBuf = Array.Empty<bool>();
+            private readonly Dictionary<FARWingAerodynamicModel, int> index =
+                new Dictionary<FARWingAerodynamicModel, int>(ByReference.Instance);
+            private readonly List<FARWingAerodynamicModel> found = new List<FARWingAerodynamicModel>();
+            private readonly List<int> ids = new List<int>();
             public int Calls;
 
-            public WingSolve(IList<FARWingAerodynamicModel> wings, bool live, int[] offsets, Vector3 velocity, float machNumber,
-                             double density)
+            public void Prepare(IList<FARWingAerodynamicModel> wings, bool live, Vector3 velocity, float machNumber, double density)
             {
                 this.wings = wings;
                 this.live = live;
-                this.offsets = offsets;
                 this.velocity = velocity;
                 this.machNumber = machNumber;
                 this.density = density;
                 n = wings.Count;
-                skip = new bool[n];
-                var index = new Dictionary<FARWingAerodynamicModel, int>(n, ByReference.Instance);
+                Calls = 0;
+
+                if (offsets.Length < n + 1)
+                    offsets = new int[Math.Max(n + 1, offsets.Length * 2)];
+                offsets[0] = 0;
+                for (int i = 0; i < n; i++)
+                    offsets[i + 1] = offsets[i] + (IsMissing(wings[i], live) ? 0 : wings[i].PredictionStateLength);
+                totalStateLen = offsets[n];
+
+                if (skip.Length < n)
+                {
+                    int cap = Math.Max(n, Math.Max(8, skip.Length * 2));
+                    skip = new bool[cap];
+                    sourceStart = new int[cap];
+                    sourceLen = new int[cap];
+                    last = new double[3 * cap];
+                    forces = new Vector3d[cap];
+                    points = new Vector3d[cap];
+                    took = new bool[cap];
+                    prevBuf = new bool[cap];
+                    nowBuf = new bool[cap];
+                }
+                else
+                {
+                    Array.Clear(last, 0, 3 * n);
+                    Array.Clear(took, 0, n);
+                }
+
+                if (state.Length < totalStateLen)
+                {
+                    int cap = Math.Max(totalStateLen, Math.Max(16, state.Length * 2));
+                    state = new double[cap];
+                    fresh = new double[cap];
+                }
+
+                index.Clear();
                 for (int i = 0; i < n; i++)
                 {
-                    skip[i] = IsMissing(wings[i], live) || wings[i].GetShielded();
-                    if (!IsMissing(wings[i], live))
+                    bool missing = IsMissing(wings[i], live);
+                    skip[i] = missing || wings[i].GetShielded();
+                    if (!missing)
                         index[wings[i]] = i;
                 }
 
-                sources = new int[n][];
-                var found = new List<FARWingAerodynamicModel>();
-                var ids = new List<int>();
+                sourceFlat.Clear();
                 for (int i = 0; i < n; i++)
                 {
                     if (skip[i])
+                    {
+                        sourceStart[i] = 0;
+                        sourceLen[i] = 0;
                         continue;
+                    }
                     found.Clear();
                     ids.Clear();
                     wings[i].AddStateSources(found);
                     bool known = true;
-                    foreach (FARWingAerodynamicModel src in found)
+                    for (int fi = 0; fi < found.Count; fi++)
                     {
+                        FARWingAerodynamicModel src = found[fi];
                         if (ReferenceEquals(src, null) || ReferenceEquals(src, wings[i]))
                             continue;
                         if (!index.TryGetValue(src, out int j))
@@ -640,15 +729,20 @@ namespace FerramAerospaceResearch.FARAeroComponents
                             ids.Add(j);
                     }
 
-                    sources[i] = known ? ids.ToArray() : null;
+                    if (known)
+                    {
+                        sourceStart[i] = sourceFlat.Count;
+                        sourceLen[i] = ids.Count;
+                        for (int k = 0; k < ids.Count; k++)
+                            sourceFlat.Add(ids[k]);
+                    }
+                    else
+                    {
+                        sourceStart[i] = 0;
+                        sourceLen[i] = -1;
+                    }
                 }
 
-                state = new double[offsets[n]];
-                fresh = new double[offsets[n]];
-                last = new double[3 * n];
-                forces = new Vector3d[n];
-                points = new Vector3d[n];
-                took = new bool[n];
                 // the state each wing starts from: what its first call reads
                 for (int i = 0; i < n; i++)
                     if (!IsMissing(wings[i], live))
@@ -659,8 +753,10 @@ namespace FerramAerospaceResearch.FARAeroComponents
             public void Run(bool all)
             {
                 // moved: whether a wing's state changed at its call in the pass before (prev) and in this one (now)
-                var prev = new bool[n];
-                var now = new bool[n];
+                bool[] prev = prevBuf;
+                bool[] now = nowBuf;
+                Array.Clear(prev, 0, n);
+                Array.Clear(now, 0, n);
                 for (int pass = 0; pass < MaxPredictionPasses; pass++)
                 {
                     bool changed = Pass(all || pass == 0, prev, now) || pass == 0;
@@ -708,13 +804,24 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
             private bool SourceMoved(int i, bool[] prev, bool[] now)
             {
-                int[] src = sources[i];
-                if (src == null)
+                int len = sourceLen[i];
+                if (len < 0)
                     return true;
-                foreach (int j in src)
+                int start = sourceStart[i];
+                for (int k = 0; k < len; k++)
+                {
+                    int j = sourceFlat[start + k];
                     if (j > i ? prev[j] : now[j])
                         return true;
+                }
                 return false;
+            }
+
+            public void ClearRefs()
+            {
+                wings = null;
+                index.Clear();
+                found.Clear();
             }
 
             public void AddForces(FARCenterQuery center)
@@ -972,10 +1079,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 float velocityMag = velocityWorldVector.magnitude;
                 float machNumber = (float)(velocityMag / properties.SpeedOfSound);
 
-                var center = new FARCenterQuery();
                 SimThreadContext.PredictionCall call = SimThreadContext.BeginPrediction(velocityWorldVector);
                 if (call == null)
                     return false;
+                FARCenterQuery center = slotCenters[SimThreadContext.Slot];
+                center.ClearAll();
                 try
                 {
                     call.Stamp = SimThreadContext.NewStamp();
@@ -1031,14 +1139,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                                                   velocityWorldVector,
                                                                   (float)properties.Density,
                                                                   center);
+
+                    aeroForce = center.force;
+                    aeroTorque = center.TorqueAt(snapshot.CenterOfMass);
                 }
                 finally
                 {
                     SimThreadContext.EndPrediction(call);
                 }
-
-                aeroForce = center.force;
-                aeroTorque = center.TorqueAt(snapshot.CenterOfMass);
             }
             catch (Exception e)
             {

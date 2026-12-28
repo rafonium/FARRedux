@@ -596,23 +596,39 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return area;
         }
 
+        private Vessel _cachedGuiVessel;
+        private FlightGUI _cachedFlightGUI;
+
         public void Update()
         {
-            CalculateTotalAeroForce();
+            if (!HighLogic.LoadedSceneIsFlight || vessel == null || vessel.packed)
+                return;
 
-            AeroVisualizationGUI aeroVizGUI = null;
+            if (vessel.atmDensity <= 0)
+            {
+                totalWorldSpaceAeroForce = Vector3.zero;
+                if (!updateVisualization)
+                    return;
+            }
+            else
+            {
+                CalculateTotalAeroForce();
+            }
 
-            if (FlightGUI.vesselFlightGUI != null &&
-                vessel != null &&
-                FlightGUI.vesselFlightGUI.TryGetValue(vessel, out FlightGUI flightGUI))
-                aeroVizGUI = flightGUI.AeroVizGUI;
+            if (_cachedGuiVessel != vessel || _cachedFlightGUI == null)
+            {
+                _cachedGuiVessel = vessel;
+                _cachedFlightGUI = null;
+                if (FlightGUI.vesselFlightGUI != null)
+                    FlightGUI.vesselFlightGUI.TryGetValue(vessel, out _cachedFlightGUI);
+            }
 
+            AeroVisualizationGUI aeroVizGUI = _cachedFlightGUI?.AeroVizGUI;
             if (aeroVizGUI == null)
                 return;
 
             bool anyActive = aeroVizGUI.AnyVisualizationActive;
             if (!anyActive && !updateVisualization ||
-                !HighLogic.LoadedSceneIsFlight ||
                 PhysicsGlobals.ThermalColorsDebug)
                 return;
             Color tintColor = AeroVisualizationTintingCalculation(aeroVizGUI);
@@ -958,15 +974,24 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 return;
 
             //world velocity
-            partLocalVel = rb.velocity + frameVel - FARAtmosphere.GetWind(FARAeroUtil.CurrentBody, part, rb.position);
+            Vector3 worldVel = rb.velocity + frameVel - FARAtmosphere.GetWind(FARAeroUtil.CurrentBody, part, rb.position);
+            float sqrMag = worldVel.sqrMagnitude;
+            if (sqrMag > 1e-10f)
+            {
+                float mag = Mathf.Sqrt(sqrMag);
+                worldSpaceVelNorm = worldVel * (1f / mag);
+                // InverseTransformDirection is a pure rotation (scale-invariant in Unity), preserving unit length
+                partLocalVelNorm = partTransform.InverseTransformDirection(worldSpaceVelNorm);
+                partLocalVel = partLocalVelNorm * mag;
+            }
+            else
+            {
+                worldSpaceVelNorm = Vector3.zero;
+                partLocalVelNorm = Vector3.zero;
+                partLocalVel = Vector3.zero;
+            }
 
-            worldSpaceVelNorm = partLocalVel.normalized;
-            partLocalVel = partTransform.InverseTransformDirection(partLocalVel);
-
-            partLocalVelNorm = partLocalVel.normalized;
-
-            partLocalAngVel = rb.angularVelocity;
-            partLocalAngVel = partTransform.InverseTransformDirection(partLocalAngVel);
+            partLocalAngVel = partTransform.InverseTransformDirection(rb.angularVelocity);
         }
 
         // the water tearing a part off: its drag across the water (horizontal, along the part's horizontal motion: a
@@ -981,13 +1006,28 @@ namespace FerramAerospaceResearch.FARAeroComponents
         /// water's forces are in (worldSpaceHydroForce).</summary>
         internal bool WaterTearsOff(double dt)
         {
-            Vector3 up = vessel != null ? (Vector3)vessel.upAxis : Vector3.up;
-            Vector3 along = Vector3.ProjectOnPlane(worldSpaceVelNorm, up);
+            if (part.submergedPortion <= 0 && waterDragSmooth <= 0)
+                return false;
             double drag = 0;
-            if (part.submergedPortion > 0 && along.sqrMagnitude > 1e-4f)
-                drag = Math.Max(0, -Vector3.Dot(Vector3.ProjectOnPlane(worldSpaceHydroForce, up), along.normalized));
+            if (part.submergedPortion > 0)
+            {
+                Vector3 up = vessel != null ? (Vector3)vessel.upAxis : Vector3.up;
+                Vector3 along = Vector3.ProjectOnPlane(worldSpaceVelNorm, up);
+                float sqr = along.sqrMagnitude;
+                if (sqr > 1e-4f)
+                    drag = Math.Max(0, -Vector3.Dot(Vector3.ProjectOnPlane(worldSpaceHydroForce, up), along * (1f / Mathf.Sqrt(sqr))));
+            }
             waterDragSmooth += (drag - waterDragSmooth) * (1 - Math.Exp(-dt / Math.Max(1e-3, WaterBreakTau)));
-            return part.parent != null && WaterBreakFactor > 0 && waterDragSmooth > WaterBreakLimit();
+            if (drag <= 0 && waterDragSmooth < 1e-6)
+            {
+                waterDragSmooth = 0;
+                return false;
+            }
+            // Fast lower-bound guard: WaterBreakLimit() >= part.breakingForce * WaterBreakFactor, so avoid
+            // scanning part.Modules for ModuleEngines unless drag actually exceeds the base joint threshold.
+            if (part.parent == null || WaterBreakFactor <= 0 || waterDragSmooth <= part.breakingForce * WaterBreakFactor)
+                return false;
+            return waterDragSmooth > WaterBreakLimit();
         }
 
         // an engine's mount holds WaterBreakThrustFactor times its most thrust: built for its thrust with a margin (a

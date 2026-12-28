@@ -931,6 +931,9 @@ namespace ferram4
                                                     thisWingAoA);
             }
 
+            if (EffectiveUpstreamInfluence <= 0)
+                return;
+
             double MachCoeff = (1 - thisWingMachNumber * thisWingMachNumber).Clamp(0, 1);
 
             if (MachCoeff.NearlyEqual(0))
