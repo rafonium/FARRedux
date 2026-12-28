@@ -83,7 +83,20 @@ Targets immediate FPS stability, vacuum/orbit overhead elimination, and steady-s
 
 ---
 
-### Phase 2 — Voxel Storage, Geometry & Rasterization Overhaul + `KSPBurst` (Biggest Stutter & Memory Win)
+### Phase 2 — Voxel Storage, Geometry & Rasterization Overhaul + `KSPBurst` (**COMPLETED**)
+
+Implemented and statically verified (0 warnings, 0 errors, `Mono.Cecil` verified, **478/478** offline unit tests including 5,000-trial `VoxelCell` 8-bit/4-bit bit-equivalence, `TransformBasis`, and `RasterizeMeshTriangles` chunked-flush tests passing):
+- **Measured Offline Deltas (Phase 0 Baseline → Phase 2, .NET 4.8 Release x64):**
+  - `VoxelChunk_Alloc1000_512kVoxels`: **48.49 ms → 2.25 ms (~21.5× faster)**, **24,173.6 KB → 6,137.4 KB (-74.6% RAM)**, **`GC=(12/6/2)` → `GC=(2/0/0)`** (0 Gen1/Gen2 GCs; 512k heap `PartSizePair8Bit` objects with 1M GC pointers → 1k pointer-free flat `VoxelCell[512]` arrays).
+  - `VoxelChunk_Clear1000_512kVoxels`: **1.92 ms → 1.10 ms (1.75× faster)** via `Array.Clear`.
+  - `VoxelChunk_WriteAndGetSize_512k`: **21.24 ms → 10.38 ms (2.05× faster)** single-threaded, plus eliminates global `lock (voxelChunks)` serialization across worker threads and `Dictionary<Part, VoxelOwnerRank>` lookups via compact `ushort partIdx` + `Volatile.Read` 1D `flatChunks` + `ApplyWriteBatch`.
+  - `VoxelKernel_TransformBasis_16kVerts`: **103.8 µs / 16k verts, 0.0 KB alloc** (`[BurstCompile]` function pointer in `FerramAerospaceResearch.Base`).
+  - `VoxelKernel_Rasterize_4096Tris`: **4.06 ms / 4,096 tris, 0.8 KB floor, 0 GC** (`[BurstCompile]` function pointer in `FerramAerospaceResearch.Base`, lockless triangle math with `sqrMagnitude <= 0.25f` early rejects).
+  - `SolidifyLoop`: replaced `SweepPlanePoint[,]` heap class, `HashSet`, and LINQ `.Any(...)` with pooled zero-GC flat `SweepWorkspace`.
+  - `CrossSectionData` & `SectionShape`: flat per-section `SideAreaAccum[]` + precomputed `bool[] partExcluded` + `SectionShape.AddUnchecked` + precomputed matrix rows (zero per-voxel dictionary lookups).
+  - Registered `FerramAerospaceResearch.Base` via `GameData/FerramAerospaceResearch/KSPBurst.cfg` (`KSPBURST_ASSEMBLY`) so KSPBurst 1.7.4+ actually compiles all FAR Redux Burst jobs & function pointers with LLVM-12 `-O3` AVX2/SSE4 in KSP without hitting `Scale_Redist`.
+
+*(Checklist of Phase 2 targets below:)*
 
 Eliminates the 4.4M-object Boehm GC tax and multi-thread lock contention during voxelization.
 

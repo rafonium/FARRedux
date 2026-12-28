@@ -44,6 +44,8 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 
 using System;
 using FerramAerospaceResearch.FARThreading;
+using FerramAerospaceResearch.Geometry.Voxel;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace FerramAerospaceResearch.FARPartGeometry
@@ -98,28 +100,9 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                      ? meshLocalToVesselAsBuilt
                                      : worldToVesselMatrix * meshLocalToWorld;
 
-            for (int i = 0; i < vertices.Length; i++)
-            {
-                Vector3 v = meshLocalVerts[i];
-                Vector3 vert = Vector3.zero;
-                vert.x = thisToVesselMatrix.m00 * v.x +
-                         thisToVesselMatrix.m01 * v.y +
-                         thisToVesselMatrix.m02 * v.z +
-                         thisToVesselMatrix.m03;
-                vert.y = thisToVesselMatrix.m10 * v.x +
-                         thisToVesselMatrix.m11 * v.y +
-                         thisToVesselMatrix.m12 * v.z +
-                         thisToVesselMatrix.m13;
-                vert.z = thisToVesselMatrix.m20 * v.x +
-                         thisToVesselMatrix.m21 * v.y +
-                         thisToVesselMatrix.m22 * v.z +
-                         thisToVesselMatrix.m23;
-
-                float tmpTestVert = vert.x + vert.y + vert.z;
-                if (float.IsNaN(tmpTestVert) || float.IsInfinity(tmpTestVert))
-                    ThreadSafeDebugLogger.Error("Mesh error in " + module.part.partInfo.title);
-                vertices[i] = vert;
-            }
+            TransformVerticesBurst(thisToVesselMatrix, out _, out _, out bool hasInvalid);
+            if (hasInvalid)
+                ThreadSafeDebugLogger.Error("Mesh error in " + module.part.partInfo.title);
 
             gameObjectActiveInHierarchy = meshTransform.gameObject.activeInHierarchy;
 
@@ -160,6 +143,53 @@ namespace FerramAerospaceResearch.FARPartGeometry
             return true;
         }
 
+        internal bool TrySetThisToVesselMatrixForTransform(bool hasRootOrgInv, in Matrix4x4 rootOrgInv, in Matrix4x4 partOrgMat)
+        {
+            if (meshTransform == null)
+                return false;
+            lock (this)
+            {
+                meshLocalToWorld = !isSkinned
+                                       ? meshTransform.localToWorldMatrix
+                                       : Matrix4x4.TRS(meshTransform.position, meshTransform.rotation, Vector3.one);
+                meshLocalToPart = partTransform.worldToLocalMatrix * meshLocalToWorld;
+                if (hasRootOrgInv)
+                {
+                    meshLocalToVesselAsBuilt = rootOrgInv * partOrgMat * meshLocalToPart;
+                    asBuiltValid = true;
+                }
+                else
+                {
+                    asBuiltValid = false;
+                }
+            }
+
+            return true;
+        }
+
+        private unsafe void TransformVerticesBurst(Matrix4x4 matrix, out Vector3 low, out Vector3 high, out bool hasInvalid)
+        {
+            int count = vertices.Length;
+            if (count == 0)
+            {
+                low = Vector3.one * float.PositiveInfinity;
+                high = Vector3.one * float.NegativeInfinity;
+                hasInvalid = false;
+                return;
+            }
+
+            float4x4 mat = matrix;
+            fixed (Vector3* srcPtr = meshLocalVerts)
+            fixed (Vector3* dstPtr = vertices)
+            {
+                VoxelBurstKernels.TransformBasis(
+                    (float3*)srcPtr, (float3*)dstPtr, count, ref mat,
+                    out float3 lo, out float3 hi, out hasInvalid);
+                low = lo;
+                high = hi;
+            }
+        }
+
         private void UpdateLocalToWorldMatrix()
         {
             meshLocalToWorld = !isSkinned
@@ -188,27 +218,15 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                            ? meshLocalToVesselAsBuilt
                                            : newThisToVesselMatrix * meshLocalToWorld;
 
-                Vector3 low = Vector3.one * float.PositiveInfinity;
-                Vector3 high = Vector3.one * float.NegativeInfinity;
-
-                for (int i = 0; i < vertices.Length; i++)
+                TransformVerticesBurst(tempMatrix, out Vector3 low, out Vector3 high, out bool hasInvalid);
+                if (hasInvalid)
                 {
-                    Vector3 vert = tempMatrix.MultiplyPoint3x4(meshLocalVerts[i]);
-
-                    float tmpTestVert = vert.x + vert.y + vert.z;
-                    if (float.IsNaN(tmpTestVert) || float.IsInfinity(tmpTestVert))
-                    {
-                        ThreadSafeDebugLogger.Error("Transform error in " + module.part.partInfo.title);
-                        valid = false;
-                    }
-                    else
-                    {
-                        valid = true;
-                    }
-
-                    vertices[i] = vert;
-                    low = Vector3.Min(low, vert);
-                    high = Vector3.Max(high, vert);
+                    ThreadSafeDebugLogger.Error("Transform error in " + module.part.partInfo.title);
+                    valid = false;
+                }
+                else
+                {
+                    valid = true;
                 }
 
                 bounds = new Bounds(0.5f * (high + low), high - low);

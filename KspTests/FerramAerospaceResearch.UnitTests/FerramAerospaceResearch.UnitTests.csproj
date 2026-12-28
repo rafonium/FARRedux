@@ -11,6 +11,7 @@
         <TargetFramework>net48</TargetFramework>
         <LangVersion>9</LangVersion>
         <PlatformTarget>x64</PlatformTarget>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <IsPackable>false</IsPackable>
         <IsTestProject>true</IsTestProject>
         <RootNamespace>FerramAerospaceResearch.UnitTests</RootNamespace>
@@ -46,6 +47,7 @@
         <Reference Include="UnityEngine" HintPath="$(KspManaged)/UnityEngine.dll" />
         <Reference Include="UnityEngine.CoreModule" HintPath="$(KspManaged)/UnityEngine.CoreModule.dll" />
         <Reference Include="UnityEngine.AnimationModule" HintPath="$(KspManaged)/UnityEngine.AnimationModule.dll" />
+        <Reference Include="Unity.Mathematics" HintPath="$(KspDir)/GameData/000_KSPBurst/Plugins/Unity.Mathematics.dll" />
         <!-- the game's other assemblies FAR's and KSP's types may load (not mscorlib or System*: the test runs on .NET's) -->
         <None Include="$(KspManaged)/UnityEngine.*.dll;$(KspManaged)/KSPAssets.dll;$(KspManaged)/Assembly-CSharp*.dll"
               CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" Visible="false" />

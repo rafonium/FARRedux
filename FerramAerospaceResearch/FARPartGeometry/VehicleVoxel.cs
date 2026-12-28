@@ -1,5 +1,5 @@
 /*
-Ferram Aerospace Research v0.17.0.0 "Maxwell"
+Ferram Aerospace Research v0.17.0.0 "Maxwell" (FAR Redux)
 =========================
 Aerodynamics model for Kerbal Space Program
 
@@ -44,13 +44,15 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 
 using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using ferram4;
 using FerramAerospaceResearch.FARThreading;
 using FerramAerospaceResearch.Geometry;
+using FerramAerospaceResearch.Geometry.Voxel;
 using KSPCommunityFixes;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace FerramAerospaceResearch.FARPartGeometry
@@ -58,11 +60,11 @@ namespace FerramAerospaceResearch.FARPartGeometry
     public class VehicleVoxel
     {
         private const int MAX_SWEEP_PLANES_IN_QUEUE = 8;
+        private const int WRITE_BUFFER_SIZE = 16384;
 
-        private const double RC = 0.5;
         private static int MAX_CHUNKS_IN_QUEUE = 4500;
         private static readonly Stack<VoxelChunk> clearedChunks = new Stack<VoxelChunk>();
-        private static Stack<SweepPlanePoint[,]> clearedPlanes;
+        private static Stack<SweepWorkspace> clearedWorkspaces;
 
         private static int MAX_CHUNKS_ALLOWED;
         private static int chunksInUse;
@@ -70,16 +72,24 @@ namespace FerramAerospaceResearch.FARPartGeometry
         private static double maxLocation = 255;
         private static byte maxLocationByte = 255;
         private static bool useHigherResVoxels;
+
+        [ThreadStatic] private static VoxelWrite[] tlsWriteBuffer;
+
         private readonly object _locker = new object();
         private DebugVoxelMesh voxelMesh;
 
         private double invElementSize;
         private VoxelChunk[,,] voxelChunks;
-        private Dictionary<Part, VoxelOwnerRank> partPriorities;
+        private VoxelChunk[] flatChunks;
+        private Part[] partTable;
+        private VoxelOwnerRankData[] partRanks;
+        private Dictionary<Part, ushort> partToIndex;
+        private int partCount;
         private int xLength, yLength, zLength;
         private int xCellLength, yCellLength, zCellLength;
         private int threadsQueued;
         private bool chunksRecycled;
+        private bool voxelHighRes;
 
         private VehicleVoxel(Vessel vessel)
         {
@@ -142,33 +152,30 @@ namespace FerramAerospaceResearch.FARPartGeometry
             {
                 useHigherResVoxels = FARSettingsScenarioModule.VoxelSettings.useHigherResVoxelPoints;
                 maxLocation = useHigherResVoxels ? 255 : 15;
-
                 maxLocationByte = (byte)maxLocation;
 
-                if (clearedPlanes == null)
+                if (clearedWorkspaces == null)
                 {
-                    clearedPlanes = new Stack<SweepPlanePoint[,]>();
+                    clearedWorkspaces = new Stack<SweepWorkspace>(MAX_SWEEP_PLANES_IN_QUEUE);
                     for (int i = 0; i < MAX_SWEEP_PLANES_IN_QUEUE; i++)
-                        clearedPlanes.Push(new SweepPlanePoint[1, 1]);
-
-                    clearedPlanes.TrimExcess();
+                        clearedWorkspaces.Push(new SweepWorkspace());
                 }
 
-                //2.2 / 64
+                // 2.2 / 64
                 int chunksForQueue =
                     (int)Math.Ceiling(FARSettingsScenarioModule.VoxelSettings.numVoxelsControllableVessel * 0.034375);
 
-                // the pool's chunks have the subvoxel format they were made with: a new format needs new chunks
                 bool sameFormat = clearedChunks.Count == 0 || clearedChunks.Peek().HighRes == useHigherResVoxels;
                 if (MAX_CHUNKS_IN_QUEUE == chunksForQueue && sameFormat)
                     return;
+
                 clearedChunks.Clear();
                 MAX_CHUNKS_IN_QUEUE = chunksForQueue;
                 MAX_CHUNKS_ALLOWED = (int)Math.Ceiling(1.5 * MAX_CHUNKS_IN_QUEUE);
 
                 ThreadSafeDebugLogger.Info("" + MAX_CHUNKS_IN_QUEUE + " " + MAX_CHUNKS_ALLOWED);
                 for (int i = 0; i < MAX_CHUNKS_IN_QUEUE; i++)
-                    clearedChunks.Push(new VoxelChunk(0, Vector3.zero, 0, 0, 0, null, useHigherResVoxels));
+                    clearedChunks.Push(new VoxelChunk(0, Vector3d.zero, 0, 0, 0, null, null, null, useHigherResVoxels));
 
                 clearedChunks.TrimExcess();
             }
@@ -190,9 +197,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
         )
         {
             var newVoxel = new VehicleVoxel(vessel);
-
             newVoxel.CreateVoxel(geoModules, elementCount, multiThreaded, solidify);
-
             return newVoxel;
         }
 
@@ -205,16 +210,18 @@ namespace FerramAerospaceResearch.FARPartGeometry
         {
             var min = new Vector3d(double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity);
             var max = new Vector3d(double.NegativeInfinity, double.NegativeInfinity, double.NegativeInfinity);
-            // The bounds without the landing gear: the voxel size and the grid's center are derived from these, so
-            // that a gear leg does not coarsen every part's voxels. The grid itself still covers the full bounds:
-            // gear will get finer voxels than before.
             var minFixed = min;
             var maxFixed = max;
 
-            partPriorities = new Dictionary<Part, VoxelOwnerRank>(ObjectReferenceEqualityComparer<Part>.Default);
-            //Determine bounds and "overriding parts" from geoModules
-            foreach (GeometryPartModule m in geoModules)
+            int cap = Math.Max(geoModules.Count + 1, 16);
+            var partList = new List<Part>(cap) { null }; // index 0 = empty/no part
+            var rankList = new List<VoxelOwnerRankData>(cap) { VoxelOwnerRankData.None };
+            partToIndex = new Dictionary<Part, ushort>(geoModules.Count, ObjectReferenceEqualityComparer<Part>.Default);
+
+            // Determine bounds and "overriding parts" from geoModules
+            for (int gmIdx = 0; gmIdx < geoModules.Count; gmIdx++)
             {
+                GeometryPartModule m = geoModules[gmIdx];
                 if (m is null)
                     continue;
                 bool cont = true;
@@ -222,12 +229,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 {
                     Thread.SpinWait(5);
 
-                    bool test;
-                    if (VoxelizationThreadpool.RunInMainThread)
-                        test = m.destroyed;
-                    else
-                        test = m == null;
-
+                    bool test = VoxelizationThreadpool.RunInMainThread ? m.destroyed : m == null;
                     if (!test)
                         continue;
                     cont = false;
@@ -248,16 +250,26 @@ namespace FerramAerospaceResearch.FARPartGeometry
                     maxFixed = Vector3d.Max(maxFixed, maxBounds);
                 }
 
-                if (!(m.part is null))
-                    partPriorities.Add(m.part, new VoxelOwnerRank(PartPriorityLevel(m), partPriorities.Count,
-                                                                  m.part.HasModuleImplementingFast<FARWingAerodynamicModel>()));
+                if (!(m.part is null) && !partToIndex.ContainsKey(m.part))
+                {
+                    int order = partList.Count - 1;
+                    ushort id = (ushort)partList.Count;
+                    partList.Add(m.part);
+                    rankList.Add(new VoxelOwnerRankData(PartPriorityLevel(m), order,
+                                                        m.part.HasModuleImplementingFast<FARWingAerodynamicModel>()));
+                    partToIndex.Add(m.part, id);
+                }
             }
 
+            partTable = partList.ToArray();
+            partRanks = rankList.ToArray();
+            partCount = partTable.Length;
+            voxelHighRes = useHigherResVoxels;
+
             Vector3d size = max - min;
+            Volume = size.x * size.y * size.z;
 
-            Volume = size.x * size.y * size.z; //from bounds, get voxel volume
-
-            if (double.IsInfinity(Volume)) //...if something broke, get out of here
+            if (double.IsInfinity(Volume))
             {
                 ThreadSafeDebugLogger.Error("Voxel Volume was infinity; ending voxelization");
                 return;
@@ -266,15 +278,12 @@ namespace FerramAerospaceResearch.FARPartGeometry
             Vector3d sizeFixed = maxFixed - minFixed;
             double volumeFixed = sizeFixed.x * sizeFixed.y * sizeFixed.z;
             if (double.IsInfinity(volumeFixed) || double.IsNaN(volumeFixed) || volumeFixed <= 0)
-                volumeFixed = Volume;   // nothing but wheels: size from the full bounds
+                volumeFixed = Volume;
 
             double elementVol = volumeFixed / elementCount;
             ElementSize = Math.Pow(elementVol, 1d / 3d);
             invElementSize = 1 / ElementSize;
 
-            // The grid is centered on the fixed parts too, so that a gear leg does not slide the lattice under every
-            // other part, and the center is snapped to the element grid of the vessel frame's origin (the root part).
-            // The grid is then sized to reach the full bounds from that center, so nothing is left outside it.
             Vector3d center = volumeFixed == Volume ? (max + min) * 0.5 : (maxFixed + minFixed) * 0.5;
             center = new Vector3d(Math.Round(center.x * invElementSize) * ElementSize,
                                   Math.Round(center.y * invElementSize) * ElementSize,
@@ -289,7 +298,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
             yLength = (int)Math.Ceiling(span.y * tmp) + 2;
             zLength = (int)Math.Ceiling(span.z * tmp) + 2;
 
-            lock (clearedChunks) //make sure that we can actually voxelize without breaking the memory limits
+            lock (clearedChunks)
             {
                 while (chunksInUse >= MAX_CHUNKS_ALLOWED)
                 {
@@ -304,7 +313,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
             yCellLength = yLength * 8;
             zCellLength = zLength * 8;
 
-            //this will be the distance from the center to the edges of the voxel object
             var extents = new Vector3d
             {
                 x = xLength * 4 * ElementSize,
@@ -312,11 +320,11 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 z = zLength * 4 * ElementSize
             };
 
-            //This places the center of the voxel at the center of the vehicle's fixed parts to achieve maximum symmetry
             LocalLowerRightCorner = center - extents;
             Bounds = new Bounds(center, 2 * extents);
 
             voxelChunks = new VoxelChunk[xLength, yLength, zLength];
+            flatChunks = new VoxelChunk[xLength * yLength * zLength];
 
             try
             {
@@ -351,18 +359,22 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         private void BuildVoxel(List<GeometryPartModule> geoModules, bool multiThreaded, bool solidify)
         {
-            threadsQueued = Environment.ProcessorCount - 1;
+            threadsQueued = Math.Max(1, Environment.ProcessorCount - 1);
 
             if (!multiThreaded)
-            //Go through it backwards; this ensures that children (and so interior to cargo bay parts) are handled first
             {
-                foreach (GeometryPartModule m in geoModules)
+                for (int gi = 0; gi < geoModules.Count; gi++)
                 {
-                    if (!m.Valid)
+                    GeometryPartModule m = geoModules[gi];
+                    if (m == null || !m.Valid || m.meshDataList == null)
                         continue;
-                    foreach (GeometryMesh mesh in m.meshDataList)
+                    List<GeometryMesh> meshes = m.meshDataList;
+                    for (int mi = 0; mi < meshes.Count; mi++)
+                    {
+                        GeometryMesh mesh = meshes[mi];
                         if (mesh.valid && mesh.gameObjectActiveInHierarchy)
                             UpdateFromMesh(mesh, m.part);
+                    }
                 }
             }
             else
@@ -373,7 +385,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
                     var meshParams = new VoxelShellMeshParams(geoModules.Count * i / count,
                                                               (i + 1) * geoModules.Count / count,
                                                               geoModules);
-
                     ThreadPool.QueueUserWorkItem(UpdateFromMesh, meshParams);
                 }
 
@@ -386,27 +397,31 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
             if (!solidify)
                 return;
-            threadsQueued = 2;
 
+            threadsQueued = 2;
             if (multiThreaded)
             {
                 var data = new VoxelSolidParams(0, yLength / 2 * 8, true);
                 ThreadPool.QueueUserWorkItem(SolidifyVoxel, data);
                 data = new VoxelSolidParams(yLength / 2 * 8, yCellLength, false);
                 ThreadPool.QueueUserWorkItem(SolidifyVoxel, data);
+
+                lock (_locker)
+                {
+                    while (threadsQueued > 0)
+                        Monitor.Wait(_locker);
+                }
             }
             else
             {
                 SolidifyVoxel(0, yCellLength, false);
             }
+        }
 
-            if (!multiThreaded)
-                return;
-            lock (_locker)
-            {
-                while (threadsQueued > 0)
-                    Monitor.Wait(_locker);
-            }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int FlatChunkIndex(int iSec, int jSec, int kSec)
+        {
+            return (iSec * yLength + jSec) * zLength + kSec;
         }
 
         /// <summary>
@@ -415,13 +430,14 @@ namespace FerramAerospaceResearch.FARPartGeometry
         /// </summary>
         public bool FilledAt(Vector3d local)
         {
-            if (voxelChunks == null)
+            VoxelChunk[] chunks = flatChunks;
+            if (chunks == null)
                 return false;
             Vector3d rel = (local - LocalLowerRightCorner) * invElementSize;
             int i = (int)Math.Floor(rel.x), j = (int)Math.Floor(rel.y), k = (int)Math.Floor(rel.z);
             if (i < 0 || j < 0 || k < 0 || i >= xCellLength || j >= yCellLength || k >= zCellLength)
                 return false;
-            VoxelChunk chunk = voxelChunks[i >> 3, j >> 3, k >> 3];
+            VoxelChunk chunk = chunks[((i >> 3) * yLength + (j >> 3)) * zLength + (k >> 3)];
             return chunk != null && chunk.VoxelPointExistsGlobalIndex(i + 8 * j + 64 * k);
         }
 
@@ -431,13 +447,10 @@ namespace FerramAerospaceResearch.FARPartGeometry
             ClearVisualVoxels();
         }
 
-
         public void RecycleVoxelChunks()
         {
             lock (clearedChunks)
             {
-                // once only: a chunk given back twice is in the pool twice, or there while another model has it, and is
-                // handed to two places of a model at once
                 if (chunksRecycled)
                 {
                     ThreadSafeDebugLogger.Warning("Voxel chunks given back twice: the second time ignored\n" + Environment.StackTrace);
@@ -452,24 +465,23 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         private void RecycleChunksFromArray()
         {
-            for (int i = 0; i < xLength; i++)
-                for (int j = 0; j < yLength; j++)
-                    for (int k = 0; k < zLength; k++)
-                    {
-                        VoxelChunk chunk = voxelChunks[i, j, k];
-                        if (chunk == null)
-                            continue;
+            VoxelChunk[] chunks = flatChunks;
+            if (chunks == null)
+                return;
+            for (int c = 0; c < chunks.Length; c++)
+            {
+                VoxelChunk chunk = chunks[c];
+                if (chunk == null)
+                    continue;
 
-                        chunk.ClearChunk();
-
-                        // one made before the subvoxel setting changed is not reused
-                        if (chunk.HighRes != useHigherResVoxels)
-                            continue;
-                        if (clearedChunks.Count < MAX_CHUNKS_IN_QUEUE)
-                            clearedChunks.Push(chunk);
-                        else
-                            return;
-                    }
+                chunk.ClearChunk();
+                if (chunk.HighRes != useHigherResVoxels)
+                    continue;
+                if (clearedChunks.Count < MAX_CHUNKS_IN_QUEUE)
+                    clearedChunks.Push(chunk);
+                else
+                    return;
+            }
         }
 
         // the exposed faces of the voxels each wing panel claims and a part that does not lift owns, by panel, from the
@@ -477,16 +489,15 @@ namespace FerramAerospaceResearch.FARPartGeometry
         private readonly Dictionary<Part, VoxelCrossSection.SideAreaValues> wingClaimAreas =
             new Dictionary<Part, VoxelCrossSection.SideAreaValues>(ObjectReferenceEqualityComparer<Part>.Default);
 
-        /// <summary>
-        ///     The exposed faces of the voxels each wing panel claims and another part owns, by panel, from the last
-        ///     CrossSectionData: a part on the panel that does not lift (a hinge, a pad, a light, a plate), thicker in the
-        ///     voxels it shares, which took them all. Not a wing panel or control surface overlapping it, which lifts there
-        ///     itself: an overlapped strip (the Concorde's and the Shuttle's fillers) stays shielded
-        /// </summary>
         internal Dictionary<Part, VoxelCrossSection.SideAreaValues> WingClaimAreas => wingClaimAreas;
 
-        /// <summary>Whether a part's claims rank it a wing panel (a control surface too): VoxelOwnerRank.Wing</summary>
-        private bool Lifts(Part p) => partPriorities != null && partPriorities.TryGetValue(p, out VoxelOwnerRank rank) && rank.Wing;
+        private struct SideAreaAccum
+        {
+            public double iP, iN, jP, jN, kP, kN;
+            public double exposedAreaCount;
+            public double crossSectionalAreaCount;
+            public bool touched;
+        }
 
         public void CrossSectionData(
             VoxelCrossSection[] crossSections,
@@ -498,7 +509,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
             Func<Part, bool> excludeFromShape = null
         )
         {
-            //TODO: Look into setting better limits for iterating over sweep plane to improve off-axis performance
             wingClaimAreas.Clear();
 
             Vector4d plane = CalculateEquationOfSweepPlane(orientationVector, out double wInc);
@@ -508,11 +518,11 @@ namespace FerramAerospaceResearch.FARPartGeometry
             double z = Math.Abs(plane.z);
 
             double elementArea = ElementSize * ElementSize;
+            double faceArea = elementArea;
 
             bool frontIndexFound = false;
             frontIndex = 0;
             backIndex = crossSections.Length - 1;
-
             sectionThickness = ElementSize;
 
             var sectionNormalToVesselCoords = Matrix4x4.TRS(Vector3.zero,
@@ -521,8 +531,11 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                                             Vector3.one);
             Matrix4x4 vesselToSectionNormal = sectionNormalToVesselCoords.inverse;
 
-            //the body's outline each section (the parts not excludeFromShape: the wings), for the crossflow's Newtonian
-            //widths; its frame's in-plane axes in vessel coordinates, the same for every section
+            // Precompute linear transform rows (avoids Matrix4x4.MultiplyVector + Vector3 ctor per voxel)
+            float m00 = vesselToSectionNormal.m00, m01 = vesselToSectionNormal.m01, m02 = vesselToSectionNormal.m02;
+            float m10 = vesselToSectionNormal.m10, m11 = vesselToSectionNormal.m11, m12 = vesselToSectionNormal.m12;
+            float m20 = vesselToSectionNormal.m20, m21 = vesselToSectionNormal.m21, m22 = vesselToSectionNormal.m22;
+
             var shape = new SectionShape(excludeFromShape,
                                          (int)Math.Ceiling(Math.Sqrt((double)xCellLength * xCellLength +
                                                                      (double)yCellLength * yCellLength +
@@ -530,60 +543,66 @@ namespace FerramAerospaceResearch.FARPartGeometry
             Vector3d sectionXAxis = sectionNormalToVesselCoords.MultiplyVector(Vector3.right);
             Vector3d sectionYAxis = sectionNormalToVesselCoords.MultiplyVector(Vector3.up);
 
-            //Code has multiple optimizations to take advantage of the limited range of values that are included.  They are listed below
-            //(int)Math.Ceiling(x) -> (int)(x + 1)      for x > 0
-            //(int)Math.Round(x) -> (int)(x + 0.5f)     for x > 0
-            //(int)Math.Floor(x) -> (int)(x)            for x > 0
+            // Precompute per-part exclusion flags and flat accumulators indexed by compact partIdx (0 dictionary hashing per voxel)
+            int pCount = partCount;
+            var partExcluded = new bool[pCount];
+            if (excludeFromShape != null)
+            {
+                for (int p = 1; p < pCount; p++)
+                    partExcluded[p] = excludeFromShape(partTable[p]);
+            }
 
-            //Check y first, since it is most likely to be the flow direction
+            var partAccum = new SideAreaAccum[pCount];
+            var touchedParts = new int[pCount];
+            int touchedCount = 0;
+
+            bool trackWingShared = FARDebugValues.wingSharedVoxels;
+            var wingAccum = trackWingShared ? new SideAreaAccum[pCount] : null;
+            var touchedWings = trackWingShared ? new int[pCount] : null;
+            int touchedWingCount = 0;
+
+            bool highRes = voxelHighRes;
+            byte maxLoc = highRes ? (byte)255 : (byte)15;
+            VoxelChunk[] chunks = flatChunks;
+            int yLen = yLength;
+            int zLen = zLength;
+
+            // Check y first, since it is most likely to be the flow direction
             if (y >= z && y >= x)
             {
                 int sectionCount = yCellLength + (int)(xCellLength * x / y + 1) + (int)(zCellLength * z / y + 1);
                 sectionCount = Math.Min(sectionCount, crossSections.Length);
                 double angleSizeIncreaseFactor = Math.Sqrt((x + y + z) / y);
-                //account for different angles effects on voxel cube's projected area
                 elementArea *= angleSizeIncreaseFactor;
 
                 ThreadSafeDebugLogger.Info("Voxel Element CrossSection Area: " + elementArea);
 
                 double invMag = 1 / Math.Sqrt(x * x + y * y + z * z);
-
                 sectionThickness *= y * invMag;
 
                 double invYPlane = 1 / plane.y;
-
                 plane.x *= invYPlane;
                 plane.z *= invYPlane;
                 plane.w *= invYPlane;
-
                 wInc *= invYPlane;
-
-                //shift the plane to auto-account for midpoint rounding, allowing it to be simple casts to int
                 plane.w -= 0.5;
 
                 for (int m = 0; m < sectionCount; m++)
                 {
-                    double areaCount = 0;
-                    double centx = 0;
-                    double centy = 0;
-                    double centz = 0;
-
+                    double areaCount = 0, centx = 0, centy = 0, centz = 0;
                     double i_xx = 0, i_xy = 0, i_yy = 0;
-                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas =
-                        crossSections[m].partSideAreaValues;
+
+                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas = crossSections[m].partSideAreaValues;
                     partSideAreas.Clear();
                     shape.Reset();
+                    touchedCount = 0;
 
-                    //Overall ones iterate over the actual voxel indices (to make use of the equation of the plane) but are used to get chunk indices
                     for (int iOverall = 0; iOverall < xCellLength; iOverall += 8)
                         for (int kOverall = 0; kOverall < zCellLength; kOverall += 8)
                         {
                             int jSect1, jSect3;
-
-                            //Determine high and low points on this quad of the plane
                             if (plane.x * plane.z > 0.0)
                             {
-                                //End points of the plane
                                 jSect1 = (int)-(plane.x * iOverall + plane.z * kOverall + plane.w);
                                 jSect3 = (int)-(plane.x * (iOverall + 7) + plane.z * (kOverall + 7) + plane.w);
                             }
@@ -593,8 +612,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                 jSect3 = (int)-(plane.x * iOverall + plane.z * (kOverall + 7) + plane.w);
                             }
 
-                            int jSect2 = (int)((jSect1 + jSect3) * 0.5); //Central point
-
+                            int jSect2 = (int)((jSect1 + jSect3) * 0.5);
                             int jMin = Math.Min(jSect1, jSect3);
                             int jMax = Math.Max(jSect1, jSect3) + 1;
 
@@ -602,88 +620,51 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             jSect2 >>= 3;
                             jSect3 = jMax - 1 >> 3;
 
-                            if (jSect1 >= yLength) //if the smallest sect is above the limit, they all are
+                            if (jSect1 >= yLen || jSect3 < 0)
                                 continue;
 
-                            if (jSect3 < 0) //if the largest sect is below the limit, they all are
-                                continue;
+                            int iSect = iOverall >> 3;
+                            int kSect = kOverall >> 3;
+                            int iBase = iSect * yLen;
 
-                            //If chunk indices are identical, only get that one and it's very simple; only need to check 1 and 3, because if any are different, it must be those
                             if (jSect1 == jSect3)
                             {
                                 if (jSect1 < 0)
                                     continue;
-
-                                VoxelChunk sect = voxelChunks[iOverall >> 3, jSect1, kOverall >> 3];
-
+                                VoxelChunk sect = chunks[(iBase + jSect1) * zLen + kSect];
                                 if (sect == null)
                                     continue;
 
-                                //Finally, iterate over the chunk
                                 for (int i = iOverall; i < iOverall + 8; i++)
                                 {
                                     double tmp = plane.x * i + plane.w;
                                     for (int k = kOverall; k < kOverall + 8; k++)
                                     {
                                         int j = (int)-(plane.z * k + tmp);
-
                                         if (j < jMin || j > jMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair = sect.GetVoxelPartSizePairGlobalIndex(index);
-
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
-                            else //Two or three different indices requires separate handling
+                            else
                             {
-                                VoxelChunk sect1 = null, sect2 = null, sect3 = null;
-
-                                int iSect = iOverall >> 3;
-                                int kSect = kOverall >> 3;
-                                bool validSects = false;
-                                if (!(jSect1 < 0)) //this block ensures that there are sections here to check
-                                {
-                                    sect1 = voxelChunks[iSect, jSect1, kSect];
-                                    if (sect1 != null)
-                                        validSects = true;
-                                }
-
-                                if (!(jSect2 < 0 || jSect2 >= yLength))
-                                {
-                                    sect2 = voxelChunks[iSect, jSect2, kSect];
-                                    if (sect2 != null && sect2 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!(jSect3 >= yLength))
-                                {
-                                    sect3 = voxelChunks[iSect, jSect3, kSect];
-                                    if (sect3 != null && sect3 != sect2 && sect3 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!validSects)
+                                VoxelChunk sect1 = jSect1 >= 0 ? chunks[(iBase + jSect1) * zLen + kSect] : null;
+                                VoxelChunk sect2 = jSect2 >= 0 && jSect2 < yLen ? chunks[(iBase + jSect2) * zLen + kSect] : null;
+                                VoxelChunk sect3 = jSect3 < yLen ? chunks[(iBase + jSect3) * zLen + kSect] : null;
+                                if (sect1 == null && sect2 == null && sect3 == null)
                                     continue;
 
                                 for (int i = iOverall; i < iOverall + 8; i++)
@@ -692,120 +673,41 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                     for (int k = kOverall; k < kOverall + 8; k++)
                                     {
                                         int j = (int)-(plane.z * k + tmp);
-
                                         if (j < jMin || j > jMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair;
-
                                         int jSect = j >> 3;
-                                        if (jSect == jSect1 && sect1 != null)
-                                            pair = sect1.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (jSect == jSect2 && sect2 != null)
-                                            pair = sect2.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (jSect == jSect3 && sect3 != null)
-                                            pair = sect3.GetVoxelPartSizePairGlobalIndex(index);
-                                        else
+                                        VoxelChunk sect = jSect == jSect1 ? sect1
+                                                        : jSect == jSect2 ? sect2
+                                                        : jSect == jSect3 ? sect3
+                                                        : null;
+                                        if (sect == null)
                                             continue;
 
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
                         }
 
-                    var centroid = new Vector3d(centx, centy, centz);
-                    if (areaCount > 0)
-                    {
-                        if (frontIndexFound)
-                        {
-                            backIndex = m;
-                        }
-                        else
-                        {
-                            frontIndexFound = true;
-                            frontIndex = m;
-                        }
-
-                        centroid /= areaCount;
-                    }
-
-                    Vector3 localCentroid = vesselToSectionNormal.MultiplyVector(centroid);
-                    i_xx -= areaCount * localCentroid.x * localCentroid.x;
-                    i_xy -= areaCount * localCentroid.x * localCentroid.y;
-                    i_yy -= areaCount * localCentroid.y * localCentroid.y;
-
-                    double tanPrinAngle = TanPrincipalAxisAngle(i_xx, i_yy, i_xy);
-                    Vector3 axis1 = new Vector3(1, 0, 0), axis2 = new Vector3(0, 0, 1);
-                    double flatnessRatio = 1;
-
-                    if (!tanPrinAngle.NearlyEqual(0))
-                    {
-                        axis1 = new Vector3(1, 0, (float)tanPrinAngle);
-                        axis1.Normalize();
-                        axis2 = new Vector3(axis1.z, 0, -axis1.x);
-
-                        flatnessRatio = i_xy * axis2.z / axis2.x + i_xx;
-                        flatnessRatio = (i_xy * tanPrinAngle + i_xx) / flatnessRatio;
-                        flatnessRatio = Math.Sqrt(Math.Sqrt(flatnessRatio));
-                    }
-
-                    if (double.IsNaN(flatnessRatio))
-                        flatnessRatio = 1;
-
-                    Vector3 principalAxis;
-                    if (flatnessRatio > 1)
-                    {
-                        principalAxis = axis1;
-                    }
-                    else
-                    {
-                        flatnessRatio = 1 / flatnessRatio;
-                        principalAxis = axis2;
-                    }
-
-                    if (flatnessRatio > 10)
-                        flatnessRatio = 10;
-
-                    principalAxis = sectionNormalToVesselCoords.MultiplyVector(principalAxis);
-
-                    crossSections[m].centroid = centroid * ElementSize + LocalLowerRightCorner;
-                    crossSections[m].bodyCentroid = shape.Cells > 0
-                                                        ? (Vector3d)sectionNormalToVesselCoords.MultiplyVector((Vector3)shape.MeanLocation) *
-                                                          ElementSize + LocalLowerRightCorner
-                                                        : crossSections[m].centroid;
-
-                    if (double.IsNaN(areaCount))
-                        ThreadSafeDebugLogger.Error("FAR VOXEL ERROR: areacount is NaN at section " + m);
-
-                    crossSections[m].area = areaCount * elementArea;
-                    crossSections[m].flatnessRatio = flatnessRatio;
-                    crossSections[m].flatNormalVector = principalAxis;
-                    shape.Finish(ElementSize, elementArea, out crossSections[m].newtonWidthXLo,
-                                 out crossSections[m].newtonWidthXHi, out crossSections[m].newtonWidthYLo,
-                                 out crossSections[m].newtonWidthYHi, out crossSections[m].newtonBreadthX,
-                                 out crossSections[m].newtonBreadthY, out crossSections[m].bodyArea);
-                    crossSections[m].sectionXAxis = sectionXAxis;
-                    crossSections[m].sectionYAxis = sectionYAxis;
+                    FlushPartSideAreas(partAccum, touchedParts, touchedCount, partSideAreas);
+                    FinalizeSection(
+                        ref crossSections[m], m, areaCount, centx, centy, centz,
+                        i_xx, i_xy, i_yy, elementArea,
+                        vesselToSectionNormal, sectionNormalToVesselCoords,
+                        sectionXAxis, sectionYAxis, shape,
+                        ref frontIndexFound, ref frontIndex, ref backIndex);
 
                     plane.w += wInc;
                 }
@@ -815,42 +717,34 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 int sectionCount = xCellLength + (int)(yCellLength * y / x + 1) + (int)(zCellLength * z / x + 1);
                 sectionCount = Math.Min(sectionCount, crossSections.Length);
                 double angleSizeIncreaseFactor = Math.Sqrt((x + y + z) / x);
-                //account for different angles effects on voxel cube's projected area
                 elementArea *= angleSizeIncreaseFactor;
 
                 ThreadSafeDebugLogger.Info("Voxel Element CrossSection Area: " + elementArea);
 
                 double invMag = 1 / Math.Sqrt(x * x + y * y + z * z);
-
                 sectionThickness *= x * invMag;
 
                 double i_xx = 0, i_xy = 0, i_yy = 0;
 
                 double invXPlane = 1 / plane.x;
-
                 plane.y *= invXPlane;
                 plane.z *= invXPlane;
                 plane.w *= invXPlane;
-
                 wInc *= invXPlane;
 
                 for (int m = 0; m < sectionCount; m++)
                 {
-                    double areaCount = 0;
-                    double centx = 0;
-                    double centy = 0;
-                    double centz = 0;
+                    double areaCount = 0, centx = 0, centy = 0, centz = 0;
 
-                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas =
-                        crossSections[m].partSideAreaValues;
+                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas = crossSections[m].partSideAreaValues;
                     partSideAreas.Clear();
                     shape.Reset();
+                    touchedCount = 0;
 
                     for (int jOverall = 0; jOverall < yCellLength; jOverall += 8)
                         for (int kOverall = 0; kOverall < zCellLength; kOverall += 8)
                         {
                             int iSect1, iSect3;
-
                             if (plane.y * plane.z > 0)
                             {
                                 iSect1 = (int)(-(plane.y * jOverall + plane.z * kOverall + plane.w) + 0.5);
@@ -863,7 +757,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             }
 
                             int iSect2 = (int)((iSect1 + iSect3) * 0.5);
-
                             int iMin = Math.Min(iSect1, iSect3);
                             int iMax = Math.Max(iSect1, iSect3) + 1;
 
@@ -871,19 +764,17 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             iSect2 >>= 3;
                             iSect3 = iMax - 1 >> 3;
 
-                            if (iSect1 >= xLength) //if the smallest sect is above the limit, they all are
+                            if (iSect1 >= xLength || iSect3 < 0)
                                 continue;
 
-                            if (iSect3 < 0) //if the largest sect is below the limit, they all are
-                                continue;
+                            int jSect = jOverall >> 3;
+                            int kSect = kOverall >> 3;
 
                             if (iSect1 == iSect3)
                             {
                                 if (iSect1 < 0)
                                     continue;
-
-                                VoxelChunk sect = voxelChunks[iSect1, jOverall >> 3, kOverall >> 3];
-
+                                VoxelChunk sect = chunks[(iSect1 * yLen + jSect) * zLen + kSect];
                                 if (sect == null)
                                     continue;
 
@@ -893,65 +784,30 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                     for (int k = kOverall; k < kOverall + 8; k++)
                                     {
                                         int i = (int)(-(plane.z * k + tmp) + 0.5);
-
                                         if (i < iMin || i > iMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair = sect.GetVoxelPartSizePairGlobalIndex(index);
-
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
                             else
                             {
-                                VoxelChunk sect1 = null, sect2 = null, sect3 = null;
-
-                                int jSect = jOverall >> 3;
-                                int kSect = kOverall >> 3;
-
-                                bool validSects = false;
-                                if (!(iSect1 < 0))
-                                {
-                                    sect1 = voxelChunks[iSect1, jSect, kSect];
-                                    if (sect1 != null)
-                                        validSects = true;
-                                }
-
-                                if (!(iSect2 < 0 || iSect2 >= xLength))
-                                {
-                                    sect2 = voxelChunks[iSect2, jSect, kSect];
-                                    if (sect2 != null && sect2 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!(iSect3 >= xLength))
-                                {
-                                    sect3 = voxelChunks[iSect3, jSect, kSect];
-                                    if (sect3 != null && sect3 != sect2 && sect3 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!validSects)
+                                VoxelChunk sect1 = iSect1 >= 0 ? chunks[(iSect1 * yLen + jSect) * zLen + kSect] : null;
+                                VoxelChunk sect2 = iSect2 >= 0 && iSect2 < xLength ? chunks[(iSect2 * yLen + jSect) * zLen + kSect] : null;
+                                VoxelChunk sect3 = iSect3 < xLength ? chunks[(iSect3 * yLen + jSect) * zLen + kSect] : null;
+                                if (sect1 == null && sect2 == null && sect3 == null)
                                     continue;
 
                                 for (int j = jOverall; j < jOverall + 8; j++)
@@ -960,120 +816,41 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                     for (int k = kOverall; k < kOverall + 8; k++)
                                     {
                                         int i = (int)(-(plane.z * k + tmp) + 0.5);
-
                                         if (i < iMin || i > iMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair;
-
                                         int iSect = i >> 3;
-                                        if (iSect == iSect1 && sect1 != null)
-                                            pair = sect1.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (iSect == iSect2 && sect2 != null)
-                                            pair = sect2.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (iSect == iSect3 && sect3 != null)
-                                            pair = sect3.GetVoxelPartSizePairGlobalIndex(index);
-                                        else
+                                        VoxelChunk sect = iSect == iSect1 ? sect1
+                                                        : iSect == iSect2 ? sect2
+                                                        : iSect == iSect3 ? sect3
+                                                        : null;
+                                        if (sect == null)
                                             continue;
 
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
                         }
 
-                    var centroid = new Vector3d(centx, centy, centz);
-                    if (areaCount > 0)
-                    {
-                        if (frontIndexFound)
-                        {
-                            backIndex = m;
-                        }
-                        else
-                        {
-                            frontIndexFound = true;
-                            frontIndex = m;
-                        }
-
-                        centroid /= areaCount;
-                    }
-
-                    Vector3 localCentroid = vesselToSectionNormal.MultiplyVector(centroid);
-                    i_xx -= areaCount * localCentroid.x * localCentroid.x;
-                    i_xy -= areaCount * localCentroid.x * localCentroid.y;
-                    i_yy -= areaCount * localCentroid.y * localCentroid.y;
-
-                    double tanPrinAngle = TanPrincipalAxisAngle(i_xx, i_yy, i_xy);
-                    Vector3 axis1 = new Vector3(1, 0, 0), axis2 = new Vector3(0, 0, 1);
-                    double flatnessRatio = 1;
-
-                    if (!tanPrinAngle.NearlyEqual(0))
-                    {
-                        axis1 = new Vector3(1, 0, (float)tanPrinAngle);
-                        axis1.Normalize();
-                        axis2 = new Vector3(axis1.z, 0, -axis1.x);
-
-                        flatnessRatio = i_xy * axis2.z / axis2.x + i_xx;
-                        flatnessRatio = (i_xy * tanPrinAngle + i_xx) / flatnessRatio;
-                        flatnessRatio = Math.Sqrt(Math.Sqrt(flatnessRatio));
-                    }
-
-                    if (double.IsNaN(flatnessRatio))
-                        flatnessRatio = 1;
-
-                    Vector3 principalAxis;
-                    if (flatnessRatio > 1)
-                    {
-                        principalAxis = axis1;
-                    }
-                    else
-                    {
-                        flatnessRatio = 1 / flatnessRatio;
-                        principalAxis = axis2;
-                    }
-
-                    if (flatnessRatio > 10)
-                        flatnessRatio = 10;
-
-                    principalAxis = sectionNormalToVesselCoords.MultiplyVector(principalAxis);
-
-                    crossSections[m].centroid = centroid * ElementSize + LocalLowerRightCorner;
-                    crossSections[m].bodyCentroid = shape.Cells > 0
-                                                        ? (Vector3d)sectionNormalToVesselCoords.MultiplyVector((Vector3)shape.MeanLocation) *
-                                                          ElementSize + LocalLowerRightCorner
-                                                        : crossSections[m].centroid;
-
-                    if (double.IsNaN(areaCount))
-                        ThreadSafeDebugLogger.Error("FAR VOXEL ERROR: areacount is NaN at section " + m);
-
-                    crossSections[m].area = areaCount * elementArea;
-                    crossSections[m].flatnessRatio = flatnessRatio;
-                    crossSections[m].flatNormalVector = principalAxis;
-                    shape.Finish(ElementSize, elementArea, out crossSections[m].newtonWidthXLo,
-                                 out crossSections[m].newtonWidthXHi, out crossSections[m].newtonWidthYLo,
-                                 out crossSections[m].newtonWidthYHi, out crossSections[m].newtonBreadthX,
-                                 out crossSections[m].newtonBreadthY, out crossSections[m].bodyArea);
-                    crossSections[m].sectionXAxis = sectionXAxis;
-                    crossSections[m].sectionYAxis = sectionYAxis;
+                    FlushPartSideAreas(partAccum, touchedParts, touchedCount, partSideAreas);
+                    FinalizeSection(
+                        ref crossSections[m], m, areaCount, centx, centy, centz,
+                        i_xx, i_xy, i_yy, elementArea,
+                        vesselToSectionNormal, sectionNormalToVesselCoords,
+                        sectionXAxis, sectionYAxis, shape,
+                        ref frontIndexFound, ref frontIndex, ref backIndex);
 
                     plane.w += wInc;
                 }
@@ -1082,46 +859,35 @@ namespace FerramAerospaceResearch.FARPartGeometry
             {
                 int sectionCount = zCellLength + (int)(xCellLength * x / z + 1) + (int)(yCellLength * y / z + 1);
                 sectionCount = Math.Min(sectionCount, crossSections.Length);
-                //account for different angles effects on voxel cube's projected area
                 double angleSizeIncreaseFactor = Math.Sqrt((x + y + z) / z);
-                //account for different angles effects on voxel cube's projected area
                 elementArea *= angleSizeIncreaseFactor;
 
                 ThreadSafeDebugLogger.Info("Voxel Element CrossSection Area: " + elementArea);
 
                 double invMag = 1 / Math.Sqrt(x * x + y * y + z * z);
-
                 sectionThickness *= z * invMag;
 
                 double i_xx = 0, i_xy = 0, i_yy = 0;
 
                 double invZPlane = 1 / plane.z;
-
                 plane.y *= invZPlane;
                 plane.x *= invZPlane;
                 plane.w *= invZPlane;
-
                 wInc *= invZPlane;
 
                 for (int m = 0; m < sectionCount; m++)
                 {
-                    double areaCount = 0;
-                    double centx = 0;
-                    double centy = 0;
-                    double centz = 0;
+                    double areaCount = 0, centx = 0, centy = 0, centz = 0;
 
-                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas =
-                        crossSections[m].partSideAreaValues;
+                    Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas = crossSections[m].partSideAreaValues;
                     partSideAreas.Clear();
                     shape.Reset();
+                    touchedCount = 0;
 
-                    //Overall ones iterate over the actual voxel indices (to make use of the equation of the plane) but are used to get chunk indices
                     for (int iOverall = 0; iOverall < xCellLength; iOverall += 8)
                         for (int jOverall = 0; jOverall < yCellLength; jOverall += 8)
                         {
                             int kSect1, kSect3;
-
-                            //Determine high and low points on this quad of the plane
                             if (plane.x * plane.y > 0)
                             {
                                 kSect1 = (int)(-(plane.x * iOverall + plane.y * jOverall + plane.w) + 0.5);
@@ -1134,7 +900,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             }
 
                             int kSect2 = (int)((kSect1 + kSect3) * 0.5);
-
                             int kMin = Math.Min(kSect1, kSect3);
                             int kMax = Math.Max(kSect1, kSect3) + 1;
 
@@ -1142,91 +907,49 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             kSect2 >>= 3;
                             kSect3 = kMax - 1 >> 3;
 
-                            if (kSect1 >= zLength) //if the smallest sect is above the limit, they all are
+                            if (kSect1 >= zLen || kSect3 < 0)
                                 continue;
 
-                            if (kSect3 < 0) //if the largest sect is below the limit, they all are
-                                continue;
+                            int ijBase = ((iOverall >> 3) * yLen + (jOverall >> 3)) * zLen;
 
-                            //If chunk indices are identical, only get that one and it's very simple
                             if (kSect1 == kSect3)
                             {
                                 if (kSect1 < 0)
                                     continue;
-
-                                VoxelChunk sect = voxelChunks[iOverall >> 3, jOverall >> 3, kSect1];
-
+                                VoxelChunk sect = chunks[ijBase + kSect1];
                                 if (sect == null)
                                     continue;
 
-                                //Finally, iterate over the chunk
                                 for (int i = iOverall; i < iOverall + 8; i++)
                                 {
                                     double tmp = plane.x * i + plane.w;
                                     for (int j = jOverall; j < jOverall + 8; j++)
                                     {
                                         int k = (int)(-(plane.y * j + tmp) + 0.5);
-
-
                                         if (k < kMin || k > kMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair = sect.GetVoxelPartSizePairGlobalIndex(index);
-
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
                             else
                             {
-                                VoxelChunk sect1 = null, sect2 = null, sect3 = null;
-
-                                int iSect = iOverall >> 3;
-                                int jSect = jOverall >> 3;
-
-                                bool validSects = false;
-                                //If indices are different, this section of the plane crosses two chunks
-                                if (!(kSect1 < 0))
-                                {
-                                    sect1 = voxelChunks[iSect, jSect, kSect1];
-                                    if (sect1 != null)
-                                        validSects = true;
-                                }
-
-                                if (!(kSect2 < 0 || kSect2 >= zLength))
-                                {
-                                    sect2 = voxelChunks[iSect, jSect, kSect2];
-                                    if (sect2 != null && sect2 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!(kSect3 >= zLength))
-                                {
-                                    sect3 = voxelChunks[iSect, jSect, kSect3];
-                                    if (sect3 != null && sect3 != sect2 && sect3 != sect1)
-                                        validSects = true;
-                                }
-
-                                if (!validSects)
+                                VoxelChunk sect1 = kSect1 >= 0 ? chunks[ijBase + kSect1] : null;
+                                VoxelChunk sect2 = kSect2 >= 0 && kSect2 < zLen ? chunks[ijBase + kSect2] : null;
+                                VoxelChunk sect3 = kSect3 < zLen ? chunks[ijBase + kSect3] : null;
+                                if (sect1 == null && sect2 == null && sect3 == null)
                                     continue;
 
                                 for (int i = iOverall; i < iOverall + 8; i++)
@@ -1235,154 +958,75 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                     for (int j = jOverall; j < jOverall + 8; j++)
                                     {
                                         int k = (int)(-(plane.y * j + tmp) + 0.5);
-
                                         if (k < kMin || k > kMax)
                                             continue;
 
-                                        int index = i + 8 * j + 64 * k;
-
-                                        PartSizePair pair;
-
                                         int kSect = k >> 3;
-                                        if (kSect == kSect1 && sect1 != null)
-                                            pair = sect1.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (kSect == kSect2 && sect2 != null)
-                                            pair = sect2.GetVoxelPartSizePairGlobalIndex(index);
-                                        else if (kSect == kSect3 && sect3 != null)
-                                            pair = sect3.GetVoxelPartSizePairGlobalIndex(index);
-                                        else
+                                        VoxelChunk sect = kSect == kSect1 ? sect1
+                                                        : kSect == kSect2 ? sect2
+                                                        : kSect == kSect3 ? sect3
+                                                        : null;
+                                        if (sect == null)
                                             continue;
 
-                                        if (pair.part is null)
+                                        ref VoxelCell cell = ref sect.GetVoxelCellRefGlobalIndex(i + 8 * j + 64 * k);
+                                        if (cell.PartIndex == 0)
                                             continue;
-                                        DetermineIfPartGetsForcesAndAreas(partSideAreas, pair, i, j, k);
 
-                                        double size = pair.GetSize();
-                                        if (size > 1.0)
-                                            size = 1.0;
-                                        areaCount += size;
-                                        centx += i * size;
-                                        centy += j * size;
-                                        centz += k * size;
-
-                                        Vector3 location = vesselToSectionNormal.MultiplyVector(new Vector3(i, j, k));
-                                        i_xx += location.x * location.x * size;
-                                        i_xy += location.x * location.y * size;
-                                        i_yy += location.y * location.y * size;
-                                        shape.Add(pair.part, location, size);
+                                        ProcessSectionVoxel(
+                                            ref cell, i, j, k, highRes, maxLoc, faceArea,
+                                            partAccum, touchedParts, ref touchedCount,
+                                            trackWingShared, wingAccum, touchedWings, ref touchedWingCount,
+                                            partExcluded, shape,
+                                            m00, m01, m02, m10, m11, m12, m20, m21, m22,
+                                            ref areaCount, ref centx, ref centy, ref centz,
+                                            ref i_xx, ref i_xy, ref i_yy);
                                     }
                                 }
                             }
                         }
 
-                    var centroid = new Vector3d(centx, centy, centz);
-                    if (areaCount > 0)
-                    {
-                        if (frontIndexFound)
-                        {
-                            backIndex = m;
-                        }
-                        else
-                        {
-                            frontIndexFound = true;
-                            frontIndex = m;
-                        }
-
-                        centroid /= areaCount;
-                    }
-
-                    Vector3 localCentroid = vesselToSectionNormal.MultiplyVector(centroid);
-                    i_xx -= areaCount * localCentroid.x * localCentroid.x;
-                    i_xy -= areaCount * localCentroid.x * localCentroid.y;
-                    i_yy -= areaCount * localCentroid.y * localCentroid.y;
-
-                    double tanPrinAngle = TanPrincipalAxisAngle(i_xx, i_yy, i_xy);
-                    Vector3 axis1 = new Vector3(1, 0, 0), axis2 = new Vector3(0, 0, 1);
-                    double flatnessRatio = 1;
-
-                    if (!tanPrinAngle.NearlyEqual(0))
-                    {
-                        axis1 = new Vector3(1, 0, (float)tanPrinAngle);
-                        axis1.Normalize();
-                        axis2 = new Vector3(axis1.z, 0, -axis1.x);
-
-                        flatnessRatio = i_xy * axis2.z / axis2.x + i_xx;
-                        flatnessRatio = (i_xy * tanPrinAngle + i_xx) / flatnessRatio;
-                        flatnessRatio = Math.Sqrt(Math.Sqrt(flatnessRatio));
-                    }
-
-                    if (double.IsNaN(flatnessRatio))
-                        flatnessRatio = 1;
-
-                    Vector3 principalAxis;
-                    if (flatnessRatio > 1)
-                    {
-                        principalAxis = axis1;
-                    }
-                    else
-                    {
-                        flatnessRatio = 1 / flatnessRatio;
-                        principalAxis = axis2;
-                    }
-
-                    if (flatnessRatio > 10)
-                        flatnessRatio = 10;
-
-                    principalAxis = sectionNormalToVesselCoords.MultiplyVector(principalAxis);
-
-                    crossSections[m].centroid = centroid * ElementSize + LocalLowerRightCorner;
-                    crossSections[m].bodyCentroid = shape.Cells > 0
-                                                        ? (Vector3d)sectionNormalToVesselCoords.MultiplyVector((Vector3)shape.MeanLocation) *
-                                                          ElementSize + LocalLowerRightCorner
-                                                        : crossSections[m].centroid;
-
-                    if (double.IsNaN(areaCount))
-                        ThreadSafeDebugLogger.Error("FAR VOXEL ERROR: areacount is NaN at section " + m);
-
-                    crossSections[m].area = areaCount * elementArea;
-                    crossSections[m].flatnessRatio = flatnessRatio;
-                    crossSections[m].flatNormalVector = principalAxis;
-                    shape.Finish(ElementSize, elementArea, out crossSections[m].newtonWidthXLo,
-                                 out crossSections[m].newtonWidthXHi, out crossSections[m].newtonWidthYLo,
-                                 out crossSections[m].newtonWidthYHi, out crossSections[m].newtonBreadthX,
-                                 out crossSections[m].newtonBreadthY, out crossSections[m].bodyArea);
-                    crossSections[m].sectionXAxis = sectionXAxis;
-                    crossSections[m].sectionYAxis = sectionYAxis;
+                    FlushPartSideAreas(partAccum, touchedParts, touchedCount, partSideAreas);
+                    FinalizeSection(
+                        ref crossSections[m], m, areaCount, centx, centy, centz,
+                        i_xx, i_xy, i_yy, elementArea,
+                        vesselToSectionNormal, sectionNormalToVesselCoords,
+                        sectionXAxis, sectionYAxis, shape,
+                        ref frontIndexFound, ref frontIndex, ref backIndex);
 
                     plane.w += wInc;
                 }
             }
 
+            if (trackWingShared && touchedWingCount > 0)
+                FlushPartSideAreas(wingAccum, touchedWings, touchedWingCount, wingClaimAreas);
+
             double denom = 1 / (sectionThickness * sectionThickness);
             maxCrossSectionArea = 0;
 
-
-            for (int i = frontIndex; i <= backIndex; i++) //calculate 2nd derivs, raw
+            for (int i = frontIndex; i <= backIndex; i++)
             {
                 double areaM1, area0, areaP1;
-
-                if (i == frontIndex) //forward difference for frontIndex
+                if (i == frontIndex)
                 {
                     areaM1 = crossSections[i].area;
                     area0 = crossSections[i + 1].area;
                     areaP1 = crossSections[i + 2].area;
                 }
-                else if (i == backIndex) //backward difference for backIndex
+                else if (i == backIndex)
                 {
                     areaM1 = crossSections[i - 2].area;
                     area0 = crossSections[i - 1].area;
                     areaP1 = crossSections[i].area;
                 }
-                else //central difference for all others
+                else
                 {
                     areaM1 = crossSections[i - 1].area;
                     area0 = crossSections[i].area;
                     areaP1 = crossSections[i + 1].area;
                 }
 
-                double areaSecondDeriv = areaM1 + areaP1 - 2 * area0;
-                areaSecondDeriv *= denom;
-
+                double areaSecondDeriv = (areaM1 + areaP1 - 2 * area0) * denom;
                 crossSections[i].secondAreaDeriv = areaSecondDeriv;
 
                 if (crossSections[i].area > maxCrossSectionArea)
@@ -1390,122 +1034,280 @@ namespace FerramAerospaceResearch.FARPartGeometry
             }
         }
 
-        private void DetermineIfPartGetsForcesAndAreas(
-            Dictionary<Part, VoxelCrossSection.SideAreaValues> partSideAreas,
-            PartSizePair voxel,
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ProcessSectionVoxel(
+            ref VoxelCell cell,
             int i,
             int j,
-            int k
+            int k,
+            bool highRes,
+            byte maxLoc,
+            double faceArea,
+            SideAreaAccum[] partAccum,
+            int[] touchedParts,
+            ref int touchedCount,
+            bool trackWingShared,
+            SideAreaAccum[] wingAccum,
+            int[] touchedWings,
+            ref int touchedWingCount,
+            bool[] partExcluded,
+            SectionShape shape,
+            float m00, float m01, float m02,
+            float m10, float m11, float m12,
+            float m20, float m21, float m22,
+            ref double areaCount,
+            ref double centx,
+            ref double centy,
+            ref double centz,
+            ref double i_xx,
+            ref double i_xy,
+            ref double i_yy
         )
         {
-            // ReSharper disable BitwiseOperatorOnEnumWithoutFlags
-            VoxelOrientationPlane filledPlanes = VoxelOrientationPlane.NONE;
-            bool partGetsForces = true;
-
-            Part p = voxel.part;
-
-            if (!partSideAreas.TryGetValue(p, out VoxelCrossSection.SideAreaValues areas))
-            {
-                areas = new VoxelCrossSection.SideAreaValues();
-                partGetsForces = false;
-            }
+            ushort pIdx = cell.PartIndex;
+            byte filledPlanes = VoxelPlane.None;
+            ref SideAreaAccum acc = ref partAccum[pIdx];
+            bool partGetsForces = acc.touched;
 
             if (i + 1 >= xCellLength || !VoxelPointExistsAtPos(i + 1, j, k))
             {
-                areas.iP += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.iP += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.X_UP;
+                filledPlanes |= VoxelPlane.XUp;
             }
 
             if (i - 1 < 0 || !VoxelPointExistsAtPos(i - 1, j, k))
             {
-                areas.iN += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.iN += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.X_DOWN;
+                filledPlanes |= VoxelPlane.XDown;
             }
 
             if (j + 1 >= yCellLength || !VoxelPointExistsAtPos(i, j + 1, k))
             {
-                areas.jP += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.jP += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.Y_UP;
+                filledPlanes |= VoxelPlane.YUp;
             }
 
             if (j - 1 < 0 || !VoxelPointExistsAtPos(i, j - 1, k))
             {
-                areas.jN += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.jN += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.Y_DOWN;
+                filledPlanes |= VoxelPlane.YDown;
             }
 
             if (k + 1 >= zCellLength || !VoxelPointExistsAtPos(i, j, k + 1))
             {
-                areas.kP += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.kP += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.Z_UP;
+                filledPlanes |= VoxelPlane.ZUp;
             }
 
             if (k - 1 < 0 || !VoxelPointExistsAtPos(i, j, k - 1))
             {
-                areas.kN += ElementSize * ElementSize;
-                areas.exposedAreaCount++;
+                acc.kN += faceArea;
+                acc.exposedAreaCount++;
                 partGetsForces = true;
             }
             else
             {
-                filledPlanes |= VoxelOrientationPlane.Z_DOWN;
+                filledPlanes |= VoxelPlane.ZDown;
             }
 
             if (partGetsForces)
             {
-                areas.crossSectionalAreaCount++;
-                partSideAreas[p] = areas;
+                if (!acc.touched)
+                {
+                    acc.touched = true;
+                    touchedParts[touchedCount++] = pIdx;
+                }
+                acc.crossSectionalAreaCount++;
             }
 
-            // a wing panel's claim on this voxel, which a part on it that does not lift owns (a hinge): its exposed faces
-            // count for the panel's shielding only (WingClaimAreas; FARDebugValues.wingSharedVoxels)
-            Part wing = voxel.wing;
-            if (!(wing is null) && !ReferenceEquals(wing, p) && FARDebugValues.wingSharedVoxels && !Lifts(p))
+            ushort wingIdx = cell.WingIndex;
+            if (trackWingShared && wingIdx != 0 && wingIdx != pIdx && partRanks[pIdx].Wing == 0)
             {
-                if (!wingClaimAreas.TryGetValue(wing, out VoxelCrossSection.SideAreaValues w))
-                    wingClaimAreas[wing] = w = new VoxelCrossSection.SideAreaValues();
-                double face = ElementSize * ElementSize;
-                if ((filledPlanes & VoxelOrientationPlane.X_UP) == 0)
-                    w.iP += face;
-                if ((filledPlanes & VoxelOrientationPlane.X_DOWN) == 0)
-                    w.iN += face;
-                if ((filledPlanes & VoxelOrientationPlane.Y_UP) == 0)
-                    w.jP += face;
-                if ((filledPlanes & VoxelOrientationPlane.Y_DOWN) == 0)
-                    w.jN += face;
-                if ((filledPlanes & VoxelOrientationPlane.Z_UP) == 0)
-                    w.kP += face;
-                if ((filledPlanes & VoxelOrientationPlane.Z_DOWN) == 0)
-                    w.kN += face;
+                ref SideAreaAccum w = ref wingAccum[wingIdx];
+                if (!w.touched)
+                {
+                    w.touched = true;
+                    touchedWings[touchedWingCount++] = wingIdx;
+                }
+                if ((filledPlanes & VoxelPlane.XUp) == 0) w.iP += faceArea;
+                if ((filledPlanes & VoxelPlane.XDown) == 0) w.iN += faceArea;
+                if ((filledPlanes & VoxelPlane.YUp) == 0) w.jP += faceArea;
+                if ((filledPlanes & VoxelPlane.YDown) == 0) w.jN += faceArea;
+                if ((filledPlanes & VoxelPlane.ZUp) == 0) w.kP += faceArea;
+                if ((filledPlanes & VoxelPlane.ZDown) == 0) w.kN += faceArea;
             }
 
-            voxel.SetFilledSides(filledPlanes);
-            // ReSharper restore BitwiseOperatorOnEnumWithoutFlags
+            cell.SetFilledSides(filledPlanes, maxLoc);
+
+            double size = cell.GetSize(highRes);
+            if (size > 1.0)
+                size = 1.0;
+
+            areaCount += size;
+            centx += i * size;
+            centy += j * size;
+            centz += k * size;
+
+            float lx = m00 * i + m01 * j + m02 * k;
+            float ly = m10 * i + m11 * j + m12 * k;
+            float lz = m20 * i + m21 * j + m22 * k;
+            i_xx += lx * lx * size;
+            i_xy += lx * ly * size;
+            i_yy += ly * ly * size;
+
+            if (!partExcluded[pIdx])
+                shape.AddUnchecked(lx, ly, lz, size);
+        }
+
+        private void FlushPartSideAreas(
+            SideAreaAccum[] accum,
+            int[] touched,
+            int touchedCount,
+            Dictionary<Part, VoxelCrossSection.SideAreaValues> dest
+        )
+        {
+            for (int t = 0; t < touchedCount; t++)
+            {
+                int pIdx = touched[t];
+                ref SideAreaAccum a = ref accum[pIdx];
+                Part p = partTable[pIdx];
+                if (!(p is null))
+                {
+                    dest[p] = new VoxelCrossSection.SideAreaValues
+                    {
+                        iP = a.iP,
+                        iN = a.iN,
+                        jP = a.jP,
+                        jN = a.jN,
+                        kP = a.kP,
+                        kN = a.kN,
+                        exposedAreaCount = a.exposedAreaCount,
+                        crossSectionalAreaCount = a.crossSectionalAreaCount
+                    };
+                }
+                a = default;
+            }
+        }
+
+        private void FinalizeSection(
+            ref VoxelCrossSection section,
+            int m,
+            double areaCount,
+            double centx,
+            double centy,
+            double centz,
+            double i_xx,
+            double i_xy,
+            double i_yy,
+            double elementArea,
+            in Matrix4x4 vesselToSectionNormal,
+            in Matrix4x4 sectionNormalToVesselCoords,
+            in Vector3d sectionXAxis,
+            in Vector3d sectionYAxis,
+            SectionShape shape,
+            ref bool frontIndexFound,
+            ref int frontIndex,
+            ref int backIndex
+        )
+        {
+            var centroid = new Vector3d(centx, centy, centz);
+            if (areaCount > 0)
+            {
+                if (frontIndexFound)
+                {
+                    backIndex = m;
+                }
+                else
+                {
+                    frontIndexFound = true;
+                    frontIndex = m;
+                }
+
+                centroid /= areaCount;
+            }
+
+            Vector3 localCentroid = vesselToSectionNormal.MultiplyVector(centroid);
+            i_xx -= areaCount * localCentroid.x * localCentroid.x;
+            i_xy -= areaCount * localCentroid.x * localCentroid.y;
+            i_yy -= areaCount * localCentroid.y * localCentroid.y;
+
+            double tanPrinAngle = TanPrincipalAxisAngle(i_xx, i_yy, i_xy);
+            Vector3 axis1 = new Vector3(1, 0, 0), axis2 = new Vector3(0, 0, 1);
+            double flatnessRatio = 1;
+
+            if (!tanPrinAngle.NearlyEqual(0))
+            {
+                axis1 = new Vector3(1, 0, (float)tanPrinAngle);
+                axis1.Normalize();
+                axis2 = new Vector3(axis1.z, 0, -axis1.x);
+
+                flatnessRatio = i_xy * axis2.z / axis2.x + i_xx;
+                flatnessRatio = (i_xy * tanPrinAngle + i_xx) / flatnessRatio;
+                flatnessRatio = Math.Sqrt(Math.Sqrt(flatnessRatio));
+            }
+
+            if (double.IsNaN(flatnessRatio))
+                flatnessRatio = 1;
+
+            Vector3 principalAxis;
+            if (flatnessRatio > 1)
+            {
+                principalAxis = axis1;
+            }
+            else
+            {
+                flatnessRatio = 1 / flatnessRatio;
+                principalAxis = axis2;
+            }
+
+            if (flatnessRatio > 10)
+                flatnessRatio = 10;
+
+            principalAxis = sectionNormalToVesselCoords.MultiplyVector(principalAxis);
+
+            section.centroid = centroid * ElementSize + LocalLowerRightCorner;
+            section.bodyCentroid = shape.Cells > 0
+                                       ? (Vector3d)sectionNormalToVesselCoords.MultiplyVector((Vector3)shape.MeanLocation) *
+                                         ElementSize + LocalLowerRightCorner
+                                       : section.centroid;
+
+            if (double.IsNaN(areaCount))
+                ThreadSafeDebugLogger.Error("FAR VOXEL ERROR: areacount is NaN at section " + m);
+
+            section.area = areaCount * elementArea;
+            section.flatnessRatio = flatnessRatio;
+            section.flatNormalVector = principalAxis;
+            shape.Finish(ElementSize, elementArea, out section.newtonWidthXLo,
+                         out section.newtonWidthXHi, out section.newtonWidthYLo,
+                         out section.newtonWidthYHi, out section.newtonBreadthX,
+                         out section.newtonBreadthY, out section.bodyArea);
+            section.sectionXAxis = sectionXAxis;
+            section.sectionYAxis = sectionYAxis;
         }
 
         private static double TanPrincipalAxisAngle(double Ixx, double Iyy, double Ixy)
@@ -1514,12 +1316,8 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 return 0;
 
             double tan2Angle = 2d * Ixy / (Ixx - Iyy);
-            double tanAngle = 1 + tan2Angle * tan2Angle;
-            tanAngle = Math.Sqrt(tanAngle);
-            tanAngle++;
-            tanAngle = tan2Angle / tanAngle;
-
-            return tanAngle;
+            double tanAngle = Math.Sqrt(1 + tan2Angle * tan2Angle) + 1;
+            return tan2Angle / tanAngle;
         }
 
         public void ClearVisualVoxels()
@@ -1528,7 +1326,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 return;
             VoxelizationThreadpool.Instance.RunOnMainThread(() =>
             {
-                if (voxelMesh == null) { FARLogger.Debug($"Visual voxel has disappeared!"); return; }
+                if (voxelMesh == null) { FARLogger.Debug("Visual voxel has disappeared!"); return; }
                 FARLogger.Debug("Clearing visual voxels");
                 voxelMesh.gameObject.SetActive(false);
                 voxelMesh.Clear();
@@ -1538,23 +1336,17 @@ namespace FerramAerospaceResearch.FARPartGeometry
         public void VisualizeVoxel(Matrix4x4 vesselLocalToWorldMatrix)
         {
             FARLogger.Debug("Creating visual voxels");
-            // Unity's <from>to<to> matrix naming is confusing, would be better to use <to>from<from> to actually
-            // correspond with multiplication order...
             Matrix4x4 vesselLocalToVoxelMeshMatrix = voxelMesh.transform.worldToLocalMatrix * vesselLocalToWorldMatrix;
             var builder = new DebugVoxel.Builder();
             var tintMap = new PartTint();
             voxelMesh.Clear(builder, xLength * yLength * zLength * 128, false);
-            for (int i = 0; i < xLength; i++)
+            VoxelChunk[] chunks = flatChunks;
+            if (chunks != null)
             {
-                for (int j = 0; j < yLength; j++)
-                {
-                    for (int k = 0; k < zLength; k++)
-                        voxelChunks[i, j, k]
-                            ?.VisualizeVoxels(vesselLocalToVoxelMeshMatrix, tintMap, voxelMesh, builder);
-                }
+                for (int c = 0; c < chunks.Length; c++)
+                    chunks[c]?.VisualizeVoxels(vesselLocalToVoxelMeshMatrix, tintMap, voxelMesh, builder);
             }
 
-            // TODO: should be a list view in GUI
             if (FARLogger.IsEnabledFor(LogLevel.Debug))
             {
                 StringBuilder sb = StringBuilderCache.Acquire();
@@ -1579,216 +1371,96 @@ namespace FerramAerospaceResearch.FARPartGeometry
             });
         }
 
-        //Only use to change size, not part
-        private void SetVoxelPointNoLock(int i, int j, int k)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private VoxelChunk GetOrCreateChunk(int iSec, int jSec, int kSec)
         {
-            //Find the voxel section that this point points to
-
-            int iSec = i >> 3;
-            int jSec = j >> 3;
-            int kSec = k >> 3;
-
-            VoxelChunk section = voxelChunks[iSec, jSec, kSec];
-            if (section == null)
-            {
-                lock (clearedChunks)
-                {
-                    if (clearedChunks.Count > 0)
-                        section = clearedChunks.Pop();
-                }
-
-                if (section == null)
-                    section = new VoxelChunk(ElementSize,
-                                             LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                             iSec * 8,
-                                             jSec * 8,
-                                             kSec * 8,
-                                             partPriorities,
-                                             useHigherResVoxels);
-                else
-                    section.SetChunk(ElementSize,
-                                     LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                     iSec * 8,
-                                     jSec * 8,
-                                     kSec * 8,
-                                     partPriorities);
-
-                voxelChunks[iSec, jSec, kSec] = section;
-            }
-
-            section.SetVoxelPointGlobalIndexNoLock(i + j * 8 + k * 64, maxLocationByte);
-        }
-
-        //Use when guaranteed that you will not attempt to write to the same section simultaneously
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private void SetVoxelPointPartOnlyNoLock(int i, int j, int k, Part part)
-        // {
-        //     //Find the voxel section that this point points to
-
-        //     int iSec = i >> 3;
-        //     int jSec = j >> 3;
-        //     int kSec = k >> 3;
-
-        //     VoxelChunk section = voxelChunks[iSec, jSec, kSec];
-        //     if (section == null)
-        //     {
-        //         lock (clearedChunks)
-        //         {
-        //             if (clearedChunks.Count > 0)
-        //                 section = clearedChunks.Pop();
-        //         }
-
-        //         if (section == null)
-        //             section = new VoxelChunk(ElementSize,
-        //                                      LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-        //                                      iSec * 8,
-        //                                      jSec * 8,
-        //                                      kSec * 8,
-        //                                      partPriorities,
-        //                                      useHigherResVoxels);
-        //         else
-        //             section.SetChunk(ElementSize,
-        //                              LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-        //                              iSec * 8,
-        //                              jSec * 8,
-        //                              kSec * 8,
-        //                              partPriorities);
-
-        //         voxelChunks[iSec, jSec, kSec] = section;
-        //     }
-
-        //     section.SetVoxelPointPartOnlyGlobalIndexNoLock(i + j * 8 + k * 64, part);
-        // }
-
-        //Use when guaranteed that you will not attempt to write to the same section simultaneously
-        private void SetVoxelPointNoLock(int i, int j, int k, Part part)
-        {
-            //Find the voxel section that this point points to
-
-            int iSec = i >> 3;
-            int jSec = j >> 3;
-            int kSec = k >> 3;
-
-            VoxelChunk section = voxelChunks[iSec, jSec, kSec];
-            if (section == null)
-            {
-                lock (clearedChunks)
-                {
-                    if (clearedChunks.Count > 0)
-                        section = clearedChunks.Pop();
-                }
-
-                if (section == null)
-                    section = new VoxelChunk(ElementSize,
-                                             LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                             iSec * 8,
-                                             jSec * 8,
-                                             kSec * 8,
-                                             partPriorities,
-                                             useHigherResVoxels);
-                else
-                    section.SetChunk(ElementSize,
-                                     LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                     iSec * 8,
-                                     jSec * 8,
-                                     kSec * 8,
-                                     partPriorities);
-
-                voxelChunks[iSec, jSec, kSec] = section;
-            }
-
-            section.SetVoxelPointGlobalIndexNoLock(i + j * 8 + k * 64, part, maxLocationByte);
-        }
-
-        private void SetVoxelPoint(int i, int j, int k, Part part, VoxelOrientationPlane plane, byte location)
-        {
-            //Find the voxel section that this point points to
-
-            int iSec = i >> 3;
-            int jSec = j >> 3;
-            int kSec = k >> 3;
-
-            VoxelChunk section;
+            int cIdx = (iSec * yLength + jSec) * zLength + kSec;
+            VoxelChunk section = Volatile.Read(ref flatChunks[cIdx]);
+            if (section != null)
+                return section;
 
             lock (voxelChunks)
             {
-                section = voxelChunks[iSec, jSec, kSec];
-                if (section == null)
+                section = flatChunks[cIdx];
+                if (section != null)
+                    return section;
+
+                lock (clearedChunks)
                 {
-                    lock (clearedChunks)
-                    {
-                        if (clearedChunks.Count > 0)
-                            section = clearedChunks.Pop();
-                    }
-
-                    if (section == null)
-                        section = new VoxelChunk(ElementSize,
-                                                 LocalLowerRightCorner +
-                                                 new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                                 iSec * 8,
-                                                 jSec * 8,
-                                                 kSec * 8,
-                                                 partPriorities,
-                                                 useHigherResVoxels);
-                    else
-                        section.SetChunk(ElementSize,
-                                         LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * ElementSize * 8,
-                                         iSec * 8,
-                                         jSec * 8,
-                                         kSec * 8,
-                                         partPriorities);
-
-                    voxelChunks[iSec, jSec, kSec] = section;
+                    if (clearedChunks.Count > 0)
+                        section = clearedChunks.Pop();
                 }
-            }
 
-            section.SetVoxelPointGlobalIndex(i + j * 8 + k * 64, part, location, plane);
+                Vector3d corner = LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * (ElementSize * 8);
+                if (section == null)
+                    section = new VoxelChunk(ElementSize, corner, iSec * 8, jSec * 8, kSec * 8,
+                                             partTable, partRanks, partToIndex, voxelHighRes);
+                else
+                    section.SetChunk(ElementSize, corner, iSec * 8, jSec * 8, kSec * 8,
+                                     partTable, partRanks, partToIndex, voxelHighRes);
+
+                voxelChunks[iSec, jSec, kSec] = section;
+                Volatile.Write(ref flatChunks[cIdx], section);
+                return section;
+            }
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private VoxelChunk GetVoxelChunk(int i, int j, int k)
-        // {
-        //     //Find the voxel section that this point points to
-        //     int iSec = i >> 3;
-        //     int jSec = j >> 3;
-        //     int kSec = k >> 3;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private VoxelChunk GetOrCreateChunkNoLock(int iSec, int jSec, int kSec)
+        {
+            int cIdx = (iSec * yLength + jSec) * zLength + kSec;
+            VoxelChunk section = flatChunks[cIdx];
+            if (section != null)
+                return section;
 
-        //     return voxelChunks[iSec, jSec, kSec];
-        // }
+            lock (clearedChunks)
+            {
+                if (clearedChunks.Count > 0)
+                    section = clearedChunks.Pop();
+            }
 
+            Vector3d corner = LocalLowerRightCorner + new Vector3d(iSec, jSec, kSec) * (ElementSize * 8);
+            if (section == null)
+                section = new VoxelChunk(ElementSize, corner, iSec * 8, jSec * 8, kSec * 8,
+                                         partTable, partRanks, partToIndex, voxelHighRes);
+            else
+                section.SetChunk(ElementSize, corner, iSec * 8, jSec * 8, kSec * 8,
+                                 partTable, partRanks, partToIndex, voxelHighRes);
+
+            voxelChunks[iSec, jSec, kSec] = section;
+            flatChunks[cIdx] = section;
+            return section;
+        }
+
+        // Only use to change size, not part (used during SolidifyLoop on disjoint j-halves)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetVoxelPointNoLock(int i, int j, int k)
+        {
+            VoxelChunk section = GetOrCreateChunkNoLock(i >> 3, j >> 3, k >> 3);
+            section.SetVoxelPointGlobalIndexNoLock(i + j * 8 + k * 64, maxLocationByte);
+        }
+
+        // Use when guaranteed no simultaneous writes to the same chunk (used during SolidifyLoop)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetVoxelPointByPartIndexNoLock(int i, int j, int k, ushort partIdx)
+        {
+            VoxelChunk section = GetOrCreateChunkNoLock(i >> 3, j >> 3, k >> 3);
+            section.SetVoxelPointByPartIndexNoLock(i + j * 8 + k * 64, partIdx, maxLocationByte);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool VoxelPointExistsAtPos(int i, int j, int k)
         {
-            //Find the voxel section that this point points to
-
-            int iSec = i >> 3;
-            int jSec = j >> 3;
-            int kSec = k >> 3;
-
-            //No locks are needed because reading and writing are not done in different threads simultaneously
-            VoxelChunk section = voxelChunks[iSec, jSec, kSec];
+            VoxelChunk section = flatChunks[((i >> 3) * yLength + (j >> 3)) * zLength + (k >> 3)];
             return section != null && section.VoxelPointExistsGlobalIndex(i + j * 8 + k * 64);
         }
 
-        private Part GetPartAtVoxelPos(int i, int j, int k)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort GetPartIndexAtVoxelPos(int i, int j, int k)
         {
-            //Find the voxel section that this point points to
-
-            int iSec = i >> 3;
-            int jSec = j >> 3;
-            int kSec = k >> 3;
-
-            //No locks are needed because reading and writing are not done in different threads simultaneously
-            return voxelChunks[iSec, jSec, kSec]?.GetVoxelPartGlobalIndex(i + j * 8 + k * 64);
+            VoxelChunk section = flatChunks[((i >> 3) * yLength + (j >> 3)) * zLength + (k >> 3)];
+            return section != null ? section.GetVoxelPartIndexGlobalIndex(i + j * 8 + k * 64) : (ushort)0;
         }
-
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private Part GetPartAtVoxelPos(int i, int j, int k, ref VoxelChunk section)
-        // {
-        //     return section.GetVoxelPartGlobalIndex(i + j * 8 + k * 64);
-        // }
 
         private void UpdateFromMesh(object meshParamsObject)
         {
@@ -1814,8 +1486,8 @@ namespace FerramAerospaceResearch.FARPartGeometry
                                 }
                         }
                     });
-                    foreach (GeometryMesh mesh in meshes)
-                        UpdateFromMesh(mesh, mesh.part);
+                    for (int i = 0; i < meshes.Count; i++)
+                        UpdateFromMesh(meshes[i], meshes[i].part);
                 }
                 else
                 {
@@ -1826,8 +1498,10 @@ namespace FerramAerospaceResearch.FARPartGeometry
                         if (module == null || !module.Valid || module.meshDataList == null)
                             continue;
 
-                        foreach (GeometryMesh mesh in module.meshDataList)
+                        List<GeometryMesh> meshList = module.meshDataList;
+                        for (int mi = 0; mi < meshList.Count; mi++)
                         {
+                            GeometryMesh mesh = meshList[mi];
                             bool updateFromMesh = false;
                             lock (mesh)
                             {
@@ -1855,21 +1529,47 @@ namespace FerramAerospaceResearch.FARPartGeometry
             }
         }
 
-        private void UpdateFromMesh(GeometryMesh mesh, Part part)
+        private unsafe void UpdateFromMesh(GeometryMesh mesh, Part part)
         {
+            Vector3[] verts = mesh.vertices;
+            int[] tris = mesh.triangles;
+            if (verts == null || tris == null || tris.Length < 3)
+                return;
+
+            ushort partIdx = 0;
+            if (!(part is null) && partToIndex != null)
+                partToIndex.TryGetValue(part, out partIdx);
+
+            VoxelWrite[] writeBuf = tlsWriteBuffer;
+            if (writeBuf == null)
+                tlsWriteBuffer = writeBuf = new VoxelWrite[WRITE_BUFFER_SIZE];
+
+            double3 corner = new double3(LocalLowerRightCorner.x, LocalLowerRightCorner.y, LocalLowerRightCorner.z);
             double area = 0, axisArea = 0;
-            for (int a = 0; a < mesh.triangles.Length; a += 3)
+            int triStart = 0;
+            int triEnd = tris.Length - (tris.Length % 3);
+
+            fixed (Vector3* vPtr = verts)
+            fixed (int* tPtr = tris)
+            fixed (VoxelWrite* wPtr = writeBuf)
             {
-                Vector3 vert1 = mesh.vertices[mesh.triangles[a]];
-                Vector3 vert2 = mesh.vertices[mesh.triangles[a + 1]];
-                Vector3 vert3 = mesh.vertices[mesh.triangles[a + 2]];
+                while (triStart < triEnd)
+                {
+                    int nextTri = VoxelBurstKernels.RasterizeMeshTriangles(
+                        (float3*)vPtr, tPtr, triStart, triEnd,
+                        ref corner, invElementSize,
+                        xCellLength, yCellLength, zCellLength,
+                        mesh.invertXYZ, maxLocation,
+                        wPtr, WRITE_BUFFER_SIZE, out int writeCount,
+                        ref area, ref axisArea);
 
-                CalculateVoxelShellForTriangle(vert1, vert2, vert3, part, mesh.invertXYZ);
+                    if (writeCount > 0)
+                        FlushVoxelWrites(writeBuf, writeCount, partIdx);
 
-                // twice the triangle's area, as a vector along its normal: its length and the sum of its components' sizes
-                Vector3 n = Vector3.Cross(vert2 - vert1, vert3 - vert1);
-                area += n.magnitude;
-                axisArea += Math.Abs(n.x) + Math.Abs(n.y) + Math.Abs(n.z);
+                    if (nextTri <= triStart)
+                        break; // safety guard against infinite loop
+                    triStart = nextTri;
+                }
             }
 
             if (part is null || !(area > 0))
@@ -1883,496 +1583,38 @@ namespace FerramAerospaceResearch.FARPartGeometry
             }
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private void CalculateVoxelShellFromTinyMesh(Vector3 minMesh, Vector3 maxMesh, Part part)
-        // {
-        //     Vector3 min = (minMesh - LocalLowerRightCorner) * invElementSize;
-        //     Vector3 max = (maxMesh - LocalLowerRightCorner) * invElementSize;
-
-        //     int lowerI = (int)min.x;
-        //     int lowerJ = (int)min.y;
-        //     int lowerK = (int)min.z;
-
-        //     int upperI = (int)(max.x + 1);
-        //     int upperJ = (int)(max.y + 1);
-        //     int upperK = (int)(max.z + 1);
-
-        //     lowerI = Math.Max(lowerI, 0);
-        //     lowerJ = Math.Max(lowerJ, 0);
-        //     lowerK = Math.Max(lowerK, 0);
-
-        //     upperI = Math.Min(upperI, xCellLength - 1);
-        //     upperJ = Math.Min(upperJ, yCellLength - 1);
-        //     upperK = Math.Min(upperK, zCellLength - 1);
-
-        //     for (int i = lowerI; i <= upperI; i++)
-        //         for (int j = lowerJ; j <= upperJ; j++)
-        //             for (int k = lowerK; k <= upperK; k++)
-        //                 SetVoxelPoint(i, j, k, part, VoxelOrientationPlane.FILL_VOXEL, 1);
-        // }
-
-        private void CalculateVoxelShellForTriangle(
-            Vector3 vert1,
-            Vector3 vert2,
-            Vector3 vert3,
-            Part part,
-            int invertXYZ
-        )
+        private void FlushVoxelWrites(VoxelWrite[] writes, int count, ushort partIdx)
         {
-            Vector4 indexPlane = CalculateEquationOfPlaneInIndices(vert1, vert2, vert3);
+            int yLen = yLength;
+            int zLen = zLength;
+            int runStart = 0;
+            ref VoxelWrite first = ref writes[0];
+            int curISec = first.I >> 3;
+            int curJSec = first.J >> 3;
+            int curKSec = first.K >> 3;
+            int curFlat = (curISec * yLen + curJSec) * zLen + curKSec;
 
-            double x = Math.Abs(indexPlane.x);
-            double y = Math.Abs(indexPlane.y);
-            double z = Math.Abs(indexPlane.z);
-
-            double testSum = x + y + z;
-            if (testSum.NearlyEqual(0) || double.IsNaN(testSum) || double.IsInfinity(testSum))
-                //after much user confusion, we're just gonna quietly swallow this error; need to change so there's a debug switch
-                return;
-
-            if (z >= y && z >= x * 0.999)
-                VoxelShellTrianglePerpZ(indexPlane, vert1, vert2, vert3, part, invertXYZ);
-            else if (x > z && x >= y)
-                VoxelShellTrianglePerpX(indexPlane, vert1, vert2, vert3, part, invertXYZ);
-            else
-                VoxelShellTrianglePerpY(indexPlane, vert1, vert2, vert3, part, invertXYZ);
-        }
-
-        private void VoxelShellTrianglePerpX(
-            Vector4 indexPlane,
-            Vector3 vert1,
-            Vector3 vert2,
-            Vector3 vert3,
-            Part part,
-            int invertTri
-        )
-        {
-            Vector3 vert1Proj = (vert1 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert2Proj = (vert2 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert3Proj = (vert3 - LocalLowerRightCorner) * invElementSize;
-
-            Vector3 p1p2 = vert2Proj - vert1Proj;
-            Vector3 p1p3 = vert3Proj - vert1Proj;
-
-            int signW = -Math.Sign(Vector3.Cross(p1p2, p1p3).x) * invertTri;
-
-            double dot12_12 = p1p2.z * p1p2.z + p1p2.y * p1p2.y;
-            double dot12_13 = p1p2.z * p1p3.z + p1p2.y * p1p3.y;
-            double dot13_13 = p1p3.z * p1p3.z + p1p3.y * p1p3.y;
-
-            double invDenom = 1 / (dot12_12 * dot13_13 - dot12_13 * dot12_13);
-
-            int lowJ = (int)(Math.Min(vert1Proj.y, Math.Min(vert2Proj.y, vert3Proj.y)) - 1);
-            int highJ = (int)Math.Ceiling(Math.Max(vert1Proj.y, Math.Max(vert2Proj.y, vert3Proj.y)) + 1);
-            int lowK = (int)(Math.Min(vert1Proj.z, Math.Min(vert2Proj.z, vert3Proj.z)) - 1);
-            int highK = (int)Math.Ceiling(Math.Max(vert1Proj.z, Math.Max(vert2Proj.z, vert3Proj.z)) + 1);
-
-            if (lowJ < 0)
-                lowJ = 0;
-            if (lowK < 0)
-                lowK = 0;
-            if (highJ >= yCellLength)
-                highJ = yCellLength - 1;
-            if (highK >= zCellLength)
-                highK = zCellLength - 1;
-
-            double invIndexPlaneX = 1 / indexPlane.x;
-
-            for (int j = lowJ; j <= highJ; ++j)
-                for (int k = lowK; k <= highK; ++k)
+            for (int idx = 1; idx < count; idx++)
+            {
+                ref VoxelWrite w = ref writes[idx];
+                int iSec = w.I >> 3;
+                int jSec = w.J >> 3;
+                int kSec = w.K >> 3;
+                int flat = (iSec * yLen + jSec) * zLen + kSec;
+                if (flat != curFlat)
                 {
-                    var pt = new Vector3(0, j, k);
-                    Vector3 p1TestPt = pt - vert1Proj;
-                    double dot12_test = p1p2.z * p1TestPt.z + p1p2.y * p1TestPt.y;
-                    double dot13_test = p1p3.z * p1TestPt.z + p1p3.y * p1TestPt.y;
-
-                    double u = (dot13_13 * dot12_test - dot12_13 * dot13_test) * invDenom;
-                    double v = (dot12_12 * dot13_test - dot12_13 * dot12_test) * invDenom;
-
-                    double iFloat = -(indexPlane.y * j + indexPlane.z * k + indexPlane.w) * invIndexPlaneX;
-                    int i = (int)Math.Round(iFloat);
-                    if (i < 0 || i >= xCellLength)
-                        continue;
-
-                    pt.x = i;
-                    p1TestPt.x = pt.x - vert1Proj.x;
-
-                    VoxelOrientationPlane plane;
-                    byte location;
-                    double floatLoc;
-                    if (u >= 0 && v >= 0 && u + v <= 1)
-                    {
-                        floatLoc = (i - iFloat) * signW + 0.5;
-                        floatLoc *= maxLocation;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.X_UP : VoxelOrientationPlane.X_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-                    Vector3 p2TestPt = pt - vert2Proj;
-                    Vector3 p3TestPt = pt - vert3Proj;
-                    if (u + v < 0.5 && p1TestPt.magnitude <= RC ||
-                        (u < 0.5 || u + v > 0.5) && p2TestPt.magnitude <= RC ||
-                        (v < 0.5 || u + v > 0.5) && p3TestPt.magnitude <= RC)
-                    {
-                        floatLoc = (i - iFloat) * signW + 0.5;
-                        floatLoc *= maxLocation * 0.25d;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.X_UP : VoxelOrientationPlane.X_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-                    bool validDistFromSide = false;
-                    double distFromSide = DistanceFromSide(p1p2, p1TestPt);
-                    if (distFromSide <= RC)
-                    {
-                        validDistFromSide = true;
-                    }
-                    else
-                    {
-                        distFromSide = DistanceFromSide(p1p3, p1TestPt);
-                        if (distFromSide <= RC)
-                        {
-                            validDistFromSide = true;
-                        }
-                        else
-                        {
-                            distFromSide = DistanceFromSide(vert3Proj - vert2Proj, p2TestPt);
-                            if (distFromSide <= RC)
-                                validDistFromSide = true;
-                        }
-                    }
-
-                    if (!validDistFromSide)
-                        continue;
-                    floatLoc = (i - iFloat) * signW + 0.5;
-                    floatLoc *= maxLocation * (RC - distFromSide);
-
-                    if (floatLoc > maxLocation)
-                        floatLoc = maxLocation;
-                    if (floatLoc < 0)
-                        floatLoc = 0;
-
-                    location = (byte)Math.Ceiling(floatLoc);
-                    plane = signW <= 0 ? VoxelOrientationPlane.X_UP : VoxelOrientationPlane.X_DOWN;
-
-                    SetVoxelPoint(i, j, k, part, plane, location);
+                    VoxelChunk chunk = GetOrCreateChunk(curISec, curJSec, curKSec);
+                    chunk.ApplyWriteBatch(writes, runStart, idx, partIdx);
+                    runStart = idx;
+                    curISec = iSec;
+                    curJSec = jSec;
+                    curKSec = kSec;
+                    curFlat = flat;
                 }
-        }
+            }
 
-        private void VoxelShellTrianglePerpY(
-            Vector4 indexPlane,
-            Vector3 vert1,
-            Vector3 vert2,
-            Vector3 vert3,
-            Part part,
-            int invertTri
-        )
-        {
-            Vector3 vert1Proj = (vert1 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert2Proj = (vert2 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert3Proj = (vert3 - LocalLowerRightCorner) * invElementSize;
-
-            Vector3 p1p2 = vert2Proj - vert1Proj;
-            Vector3 p1p3 = vert3Proj - vert1Proj;
-
-            int signW = -Math.Sign(Vector3.Cross(p1p2, p1p3).y) * invertTri;
-
-            double dot12_12 = p1p2.x * p1p2.x + p1p2.z * p1p2.z;
-            double dot12_13 = p1p2.x * p1p3.x + p1p2.z * p1p3.z;
-            double dot13_13 = p1p3.x * p1p3.x + p1p3.z * p1p3.z;
-
-            double invDenom = 1 / (dot12_12 * dot13_13 - dot12_13 * dot12_13);
-
-            int lowI = (int)(Math.Min(vert1Proj.x, Math.Min(vert2Proj.x, vert3Proj.x)) - 1);
-            int highI = (int)Math.Ceiling(Math.Max(vert1Proj.x, Math.Max(vert2Proj.x, vert3Proj.x)) + 1);
-            int lowK = (int)(Math.Min(vert1Proj.z, Math.Min(vert2Proj.z, vert3Proj.z)) - 1);
-            int highK = (int)Math.Ceiling(Math.Max(vert1Proj.z, Math.Max(vert2Proj.z, vert3Proj.z)) + 1);
-
-
-            if (lowI < 0)
-                lowI = 0;
-            if (lowK < 0)
-                lowK = 0;
-            if (highI >= xCellLength)
-                highI = xCellLength - 1;
-            if (highK >= zCellLength)
-                highK = zCellLength - 1;
-
-            double invIndexPlaneY = 1 / indexPlane.y;
-
-            for (int i = lowI; i <= highI; ++i)
-                for (int k = lowK; k <= highK; ++k)
-                {
-                    var pt = new Vector3(i, 0, k);
-                    Vector3 p1TestPt = pt - vert1Proj;
-                    double dot12_test = p1p2.x * p1TestPt.x + p1p2.z * p1TestPt.z;
-                    double dot13_test = p1p3.x * p1TestPt.x + p1p3.z * p1TestPt.z;
-
-                    double u = (dot13_13 * dot12_test - dot12_13 * dot13_test) * invDenom;
-                    double v = (dot12_12 * dot13_test - dot12_13 * dot12_test) * invDenom;
-
-                    double jFloat = -(indexPlane.x * i + indexPlane.z * k + indexPlane.w) * invIndexPlaneY;
-                    int j = (int)Math.Round(jFloat);
-
-                    if (j < 0 || j >= yCellLength)
-                        continue;
-
-                    pt.y = j;
-                    p1TestPt.y = pt.y - vert1Proj.y;
-
-                    double floatLoc;
-                    byte location;
-                    VoxelOrientationPlane plane;
-                    if (u >= 0 && v >= 0 && u + v <= 1)
-                    {
-                        floatLoc = (j - jFloat) * signW + 0.5;
-                        floatLoc *= maxLocation;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.Y_UP : VoxelOrientationPlane.Y_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-                    Vector3 p2TestPt = pt - vert2Proj;
-                    Vector3 p3TestPt = pt - vert3Proj;
-
-                    if (u + v < 0.5 && p1TestPt.magnitude <= RC ||
-                        (u < 0.5 || u + v > 0.5) && p2TestPt.magnitude <= RC ||
-                        (v < 0.5 || u + v > 0.5) && p3TestPt.magnitude <= RC)
-                    {
-                        floatLoc = (j - jFloat) * signW + 0.5;
-                        floatLoc *= maxLocation * 0.25d;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.Y_UP : VoxelOrientationPlane.Y_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-                    bool validDistFromSide = false;
-                    double distFromSide = DistanceFromSide(p1p2, p1TestPt);
-                    if (distFromSide <= RC)
-                    {
-                        validDistFromSide = true;
-                    }
-                    else
-                    {
-                        distFromSide = DistanceFromSide(p1p3, p1TestPt);
-                        if (distFromSide <= RC)
-                        {
-                            validDistFromSide = true;
-                        }
-                        else
-                        {
-                            distFromSide = DistanceFromSide(vert3Proj - vert2Proj, p2TestPt);
-                            if (distFromSide <= RC)
-                                validDistFromSide = true;
-                        }
-                    }
-
-                    if (!validDistFromSide)
-                        continue;
-                    floatLoc = (j - jFloat) * signW + 0.5;
-                    floatLoc *= maxLocation * (RC - distFromSide);
-
-                    if (floatLoc > maxLocation)
-                        floatLoc = maxLocation;
-                    if (floatLoc < 0)
-                        floatLoc = 0;
-
-                    location = (byte)Math.Ceiling(floatLoc);
-                    plane = signW <= 0 ? VoxelOrientationPlane.Y_UP : VoxelOrientationPlane.Y_DOWN;
-
-                    SetVoxelPoint(i, j, k, part, plane, location);
-                }
-        }
-
-        private void VoxelShellTrianglePerpZ(
-            Vector4 indexPlane,
-            Vector3 vert1,
-            Vector3 vert2,
-            Vector3 vert3,
-            Part part,
-            int invertTri
-        )
-        {
-            Vector3 vert1Proj = (vert1 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert2Proj = (vert2 - LocalLowerRightCorner) * invElementSize;
-            Vector3 vert3Proj = (vert3 - LocalLowerRightCorner) * invElementSize;
-
-            Vector3 p1p2 = vert2Proj - vert1Proj;
-            Vector3 p1p3 = vert3Proj - vert1Proj;
-
-            int signW = -Math.Sign(Vector3.Cross(p1p2, p1p3).z) * invertTri;
-
-            double dot12_12 = p1p2.x * p1p2.x + p1p2.y * p1p2.y;
-            double dot12_13 = p1p2.x * p1p3.x + p1p2.y * p1p3.y;
-            double dot13_13 = p1p3.x * p1p3.x + p1p3.y * p1p3.y;
-
-            double invDenom = 1 / (dot12_12 * dot13_13 - dot12_13 * dot12_13);
-
-            int lowI = (int)(Math.Min(vert1Proj.x, Math.Min(vert2Proj.x, vert3Proj.x)) - 1);
-            int highI = (int)Math.Ceiling(Math.Max(vert1Proj.x, Math.Max(vert2Proj.x, vert3Proj.x)) + 1);
-            int lowJ = (int)(Math.Min(vert1Proj.y, Math.Min(vert2Proj.y, vert3Proj.y)) - 1);
-            int highJ = (int)Math.Ceiling(Math.Max(vert1Proj.y, Math.Max(vert2Proj.y, vert3Proj.y)) + 1);
-
-
-            if (lowJ < 0)
-                lowJ = 0;
-            if (lowI < 0)
-                lowI = 0;
-            if (highJ >= yCellLength)
-                highJ = yCellLength - 1;
-            if (highI >= xCellLength)
-                highI = xCellLength - 1;
-
-            double invIndexPlaneZ = 1 / indexPlane.z;
-
-            for (int i = lowI; i <= highI; ++i)
-                for (int j = lowJ; j <= highJ; ++j)
-                {
-                    var pt = new Vector3(i, j, 0);
-                    Vector3 p1TestPt = pt - vert1Proj;
-                    double dot12_test = p1p2.x * p1TestPt.x + p1p2.y * p1TestPt.y;
-                    double dot13_test = p1p3.x * p1TestPt.x + p1p3.y * p1TestPt.y;
-
-                    double u = (dot13_13 * dot12_test - dot12_13 * dot13_test) * invDenom;
-                    double v = (dot12_12 * dot13_test - dot12_13 * dot12_test) * invDenom;
-
-                    double kFloat = -(indexPlane.x * i + indexPlane.y * j + indexPlane.w) * invIndexPlaneZ;
-                    int k = (int)Math.Round(kFloat);
-                    if (k < 0 || k >= zCellLength)
-                        continue;
-
-                    pt.z = k;
-                    p1TestPt.z = pt.z - vert1Proj.z;
-
-                    byte location;
-                    VoxelOrientationPlane plane;
-                    double floatLoc;
-                    if (u >= 0 && v >= 0 && u + v <= 1)
-                    {
-                        floatLoc = (k - kFloat) * signW + 0.5;
-                        floatLoc *= maxLocation;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.Z_UP : VoxelOrientationPlane.Z_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-                    Vector3 p2TestPt = pt - vert2Proj;
-                    Vector3 p3TestPt = pt - vert3Proj;
-                    if (u + v < 0.5 && p1TestPt.magnitude <= RC ||
-                        (u < 0.5 || u + v > 0.5) && p2TestPt.magnitude <= RC ||
-                        (v < 0.5 || u + v > 0.5) && p3TestPt.magnitude <= RC)
-                    {
-                        floatLoc = (k - kFloat) * signW + 0.5;
-                        floatLoc *= maxLocation * 0.25d;
-
-                        if (floatLoc > maxLocation)
-                            floatLoc = maxLocation;
-                        if (floatLoc < 0)
-                            floatLoc = 0;
-
-                        location = (byte)Math.Ceiling(floatLoc);
-                        plane = signW <= 0 ? VoxelOrientationPlane.Z_UP : VoxelOrientationPlane.Z_DOWN;
-
-                        SetVoxelPoint(i, j, k, part, plane, location);
-                        continue;
-                    }
-
-
-                    bool validDistFromSide = false;
-                    double distFromSide = DistanceFromSide(p1p2, p1TestPt);
-                    if (distFromSide <= RC)
-                    {
-                        validDistFromSide = true;
-                    }
-                    else
-                    {
-                        distFromSide = DistanceFromSide(p1p3, p1TestPt);
-                        if (distFromSide <= RC)
-                        {
-                            validDistFromSide = true;
-                        }
-                        else
-                        {
-                            distFromSide = DistanceFromSide(vert3Proj - vert2Proj, p2TestPt);
-                            if (distFromSide <= RC)
-                                validDistFromSide = true;
-                        }
-                    }
-
-                    if (!validDistFromSide)
-                        continue;
-                    floatLoc = (k - kFloat) * signW + 0.5;
-                    floatLoc *= maxLocation * (RC - distFromSide);
-
-                    if (floatLoc > maxLocation)
-                        floatLoc = maxLocation;
-                    if (floatLoc < 0)
-                        floatLoc = 0;
-
-                    location = (byte)Math.Ceiling(floatLoc);
-                    plane = signW <= 0 ? VoxelOrientationPlane.Z_UP : VoxelOrientationPlane.Z_DOWN;
-
-                    SetVoxelPoint(i, j, k, part, plane, location);
-                }
-        }
-
-        private static double DistanceFromSide(Vector3 sideVector, Vector3 testVec)
-        {
-            float sideDot = Vector3.Dot(sideVector, testVec);
-            if (sideDot < 0)
-                return 1;
-
-            float sideSqMag = sideVector.sqrMagnitude;
-
-            if (sideDot > sideSqMag)
-                return 1;
-
-            Vector3 perpVector = sideDot / sideSqMag * sideVector;
-            perpVector = testVec - perpVector;
-
-            return perpVector.magnitude;
+            VoxelChunk lastChunk = GetOrCreateChunk(curISec, curJSec, curKSec);
+            lastChunk.ApplyWriteBatch(writes, runStart, count, partIdx);
         }
 
         private Vector4d CalculateEquationOfSweepPlane(Vector3 normalVector, out double wInc)
@@ -2400,58 +1642,6 @@ namespace FerramAerospaceResearch.FARPartGeometry
             return result;
         }
 
-        private Vector4d CalculateEquationOfPlaneInIndices(Vector3d pt1, Vector3d pt2, Vector3d pt3)
-        {
-            Vector3d p1p2 = pt2 - pt1;
-            Vector3d p1p3 = pt3 - pt1;
-
-            var tmp = Vector3d.Cross(p1p2, p1p3);
-
-            var result = new Vector4d(tmp.x, tmp.y, tmp.z);
-
-            result.w = result.x * (LocalLowerRightCorner.x - pt1.x) +
-                       result.y * (LocalLowerRightCorner.y - pt1.y) +
-                       result.z * (LocalLowerRightCorner.z - pt1.z);
-            result.w *= invElementSize;
-
-            return result;
-        }
-
-
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private Vector4d CalculateEquationOfPlane(Vector3d pt1, Vector3d pt2, Vector3d pt3)
-        // {
-        //     Vector3d p1p2 = pt2 - pt1;
-        //     Vector3d p1p3 = pt3 - pt1;
-
-        //     var tmp = Vector3d.Cross(p1p2, p1p3);
-
-        //     var result = new Vector4d(tmp.x, tmp.y, tmp.z);
-
-        //     result.w = -(pt1.x * result.x + pt1.y * result.y + pt1.z * result.z);
-
-        //     return result;
-        // }
-
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Local
-        // private Vector4d TransformPlaneToIndices(Vector4d plane)
-        // {
-        //     var newPlane = new Vector4d
-        //     {
-        //         x = plane.x * ElementSize,
-        //         y = plane.y * ElementSize,
-        //         z = plane.z * ElementSize,
-        //         w = plane.w +
-        //             plane.x * LocalLowerRightCorner.x +
-        //             plane.y * LocalLowerRightCorner.y +
-        //             plane.z * LocalLowerRightCorner.z
-        //     };
-
-        //     return newPlane;
-        // }
-
         private void SolidifyVoxel(object uncastData)
         {
             var parameters = (VoxelSolidParams)uncastData;
@@ -2475,32 +1665,26 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         private void SolidifyVoxel(int lowJ, int highJ, bool increasingJ)
         {
-            SweepPlanePoint[,] plane;
-            lock (clearedPlanes)
+            SweepWorkspace ws;
+            lock (clearedWorkspaces)
             {
-                while (clearedPlanes.Count == 0)
-                    Monitor.Wait(clearedPlanes);
+                while (clearedWorkspaces.Count == 0)
+                    Monitor.Wait(clearedWorkspaces);
 
-                plane = clearedPlanes.Pop();
+                ws = clearedWorkspaces.Pop();
             }
 
             try
             {
-                int xLen = plane.GetLength(0);
-                int zLen = plane.GetLength(1);
-                if (xLen < xCellLength || zLen < zCellLength)
-                    plane = new SweepPlanePoint[Math.Max(xCellLength, xLen), Math.Max(zCellLength, zLen)];
-
-                var activePts = new List<SweepPlanePoint>();
-                var inactiveInteriorPts = new HashSet<SweepPlanePoint>();
-                var neighboringSweepPlanePts = new SweepPlanePoint[4];
+                int cellTotal = xCellLength * zCellLength;
+                ws.EnsureCapacity(cellTotal);
 
                 if (increasingJ)
-                    for (int j = lowJ; j < highJ; j++) //Iterate from back of vehicle to front
-                        SolidifyLoop(j, j - 1, plane, activePts, inactiveInteriorPts, neighboringSweepPlanePts);
+                    for (int j = lowJ; j < highJ; j++)
+                        SolidifyLoop(j, j - 1, ws);
                 else
-                    for (int j = highJ - 1; j >= lowJ; j--) //Iterate from front of vehicle to back
-                        SolidifyLoop(j, j + 1, plane, activePts, inactiveInteriorPts, neighboringSweepPlanePts);
+                    for (int j = highJ - 1; j >= lowJ; j--)
+                        SolidifyLoop(j, j + 1, ws);
             }
             catch (Exception e)
             {
@@ -2508,217 +1692,230 @@ namespace FerramAerospaceResearch.FARPartGeometry
             }
             finally
             {
-                CleanSweepPlane(plane);
-                lock (clearedPlanes)
+                ws.Reset(xCellLength * zCellLength);
+                lock (clearedWorkspaces)
                 {
-                    clearedPlanes.Push(plane);
-                    Monitor.Pulse(clearedPlanes);
+                    clearedWorkspaces.Push(ws);
+                    Monitor.Pulse(clearedWorkspaces);
                 }
             }
         }
 
-        private static void CleanSweepPlane(SweepPlanePoint[,] sweepPlane)
+        private void SolidifyLoop(int j, int lastJ, SweepWorkspace ws)
         {
-            int lengthX = sweepPlane.GetLength(0);
-            int lengthZ = sweepPlane.GetLength(1);
+            SweepCell[] plane = ws.Plane;
+            int[] activeIdx = ws.ActiveIdx;
+            int[] inactiveList = ws.InactiveList;
+            int[] inactivePos = ws.InactivePos;
+            int activeCount = 0;
+            int inactiveCount = ws.InactiveCount;
 
-            for (int i = 0; i < lengthX; i++)
-                for (int k = 0; k < lengthZ; k++)
+            int xLen = xCellLength;
+            int zLen = zCellLength;
+
+            // Pass 1: iterate across the cross-section plane to add voxel shell and mark active interior points
+            for (int i = 0; i < xLen; i++)
+            {
+                int rowBase = i * zLen;
+                for (int k = 0; k < zLen; k++)
                 {
-                    SweepPlanePoint pt = sweepPlane[i, k];
-                    pt?.Clear();
-                }
-        }
+                    int cellIdx = rowBase + k;
+                    ref SweepCell pt = ref plane[cellIdx];
+                    ushort pIdx = GetPartIndexAtVoxelPos(i, j, k);
 
-        private void SolidifyLoop(
-            int j,
-            int lastJ,
-            SweepPlanePoint[,] sweepPlane,
-            List<SweepPlanePoint> activePts,
-            HashSet<SweepPlanePoint> inactiveInteriorPts,
-            SweepPlanePoint[] neighboringSweepPlanePts
-        )
-        {
-            //Iterate across the cross-section plane to add voxel shell and mark active interior points
-            for (int i = 0; i < xCellLength; i++)
-                for (int k = 0; k < zCellLength; k++)
-                {
-                    SweepPlanePoint pt = sweepPlane[i, k];
-                    Part p = GetPartAtVoxelPos(i, j, k);
-
-                    //If there is a section of voxel there, but no pt, add a new voxel shell pt to the sweep plane
-                    if (pt == null)
+                    if (pt.Mark == SweepMark.Clear)
                     {
-                        if (p is null)
+                        if (pIdx == 0)
                             continue;
-                        pt = new SweepPlanePoint(p, i, k) { jLastInactive = j };
-                        sweepPlane[i, k] = pt;
+                        pt.Mark = SweepMark.VoxelShell;
+                        pt.PartIdx = pIdx;
+                        pt.JLastInactive = j;
+                        pt.DuctingParts = false;
                     }
                     else
                     {
-                        //If there is a pt there, but no part listed, this is an interior pt or the cross-section is shrinking
-                        if (p is null)
+                        if (pIdx == 0)
                         {
-                            switch (pt.mark)
+                            if (pt.Mark == SweepMark.VoxelShell)
                             {
-                                //label it as active so that it can be determined if it is interior or not once all the points have been updated
-                                case SweepPlanePoint.MarkingType.VoxelShell:
-                                    activePts.Add(pt); //And add it to the list of active interior pts
-                                    pt.mark = SweepPlanePoint.MarkingType.Active;
-                                    break;
-                                //if this shell was previously interior, we need to know so that we can set it to the correct active
-                                case SweepPlanePoint.MarkingType.VoxelShellPreviouslyInterior:
-                                    activePts.Add(pt); //And add it to the list of active interior pts
-                                    pt.mark = SweepPlanePoint.MarkingType.ActivePassedThroughInternalShell;
-                                    break;
+                                activeIdx[activeCount++] = cellIdx;
+                                pt.Mark = SweepMark.Active;
+                            }
+                            else if (pt.Mark == SweepMark.VoxelShellPreviouslyInterior)
+                            {
+                                activeIdx[activeCount++] = cellIdx;
+                                pt.Mark = SweepMark.ActivePassedThroughInternalShell;
+                            }
+                        }
+                        else if (pt.Mark != SweepMark.VoxelShell &&
+                                 pt.Mark != SweepMark.VoxelShellPreviouslyInterior)
+                        {
+                            int pos = inactivePos[cellIdx];
+                            if (pos >= 0)
+                            {
+                                int last = inactiveList[--inactiveCount];
+                                inactiveList[pos] = last;
+                                inactivePos[last] = pos;
+                                inactivePos[cellIdx] = -1;
                             }
 
-                            //Only other situation is that it is an inactive point, in which case we do nothing here, because it is already taken care of
-                        }
-                        //only run this if it's not already labeled as part of a voxel shell
-                        else if (pt.mark != SweepPlanePoint.MarkingType.VoxelShell &&
-                                 pt.mark != SweepPlanePoint.MarkingType.VoxelShellPreviouslyInterior)
-                        {
-                            //Make sure the point is labeled as a voxel shell if there is already a part there
-                            inactiveInteriorPts.Remove(pt);
-
-                            pt.mark = pt.mark == SweepPlanePoint.MarkingType.Clear
-                                          ? SweepPlanePoint.MarkingType.VoxelShell
-                                          : SweepPlanePoint.MarkingType.VoxelShellPreviouslyInterior;
-
-
-                            pt.part = p;
-                            pt.jLastInactive = j;
+                            pt.Mark = SweepMark.VoxelShellPreviouslyInterior;
+                            pt.PartIdx = pIdx;
+                            pt.JLastInactive = j;
                         }
                     }
                 }
+            }
 
-            //Then, iterate through all active points for this section
-            for (int i = 0; i < activePts.Count; i++)
+            // Pass 2: flood-fill active interior candidates without LINQ or HashSet allocations
+            for (int a = 0; a < activeCount; a++)
             {
-                SweepPlanePoint activeInteriorPt = activePts[i]; //Get active interior pt
-                if (activeInteriorPt.i + 1 < xCellLength)        //And all of its 4-neighbors
-                    neighboringSweepPlanePts[0] = sweepPlane[activeInteriorPt.i + 1, activeInteriorPt.k];
-                else
-                    neighboringSweepPlanePts[0] = null;
-                if (activeInteriorPt.i - 1 > 0)
-                    neighboringSweepPlanePts[1] = sweepPlane[activeInteriorPt.i - 1, activeInteriorPt.k];
-                else
-                    neighboringSweepPlanePts[1] = null;
-                if (activeInteriorPt.k + 1 < zCellLength)
-                    neighboringSweepPlanePts[2] = sweepPlane[activeInteriorPt.i, activeInteriorPt.k + 1];
-                else
-                    neighboringSweepPlanePts[2] = null;
-                if (activeInteriorPt.k - 1 > 0)
-                    neighboringSweepPlanePts[3] = sweepPlane[activeInteriorPt.i, activeInteriorPt.k - 1];
-                else
-                    neighboringSweepPlanePts[3] = null;
+                int cellIdx = activeIdx[a];
+                int ci = cellIdx / zLen;
+                int ck = cellIdx - ci * zLen;
 
-                //Check if the active point is surrounded by all 4 neighbors
+                int n0 = ci + 1 < xLen ? cellIdx + zLen : -1;
+                int n1 = ci - 1 > 0 ? cellIdx - zLen : -1;
+                int n2 = ck + 1 < zLen ? cellIdx + 1 : -1;
+                int n3 = ck - 1 > 0 ? cellIdx - 1 : -1;
+
                 bool remove =
-                    neighboringSweepPlanePts.Any(neighbor => neighbor == null ||
-                                                             neighbor.mark == SweepPlanePoint.MarkingType.Clear);
-                if (remove) //If it is set to be removed...
-                {
-                    //Go through all the neighboring points
-                    foreach (SweepPlanePoint neighbor in neighboringSweepPlanePts)
-                    {
-                        //For the ones that exist, and are inactive interior...
-                        if (neighbor == null || neighbor.mark != SweepPlanePoint.MarkingType.InactiveInterior)
-                            continue;
-                        inactiveInteriorPts.Remove(neighbor);               //remove them from inactiveInterior
-                        neighbor.mark = SweepPlanePoint.MarkingType.Active; //...mark them active
-                        activePts.Add(neighbor);                            //And add them to the end of activePts
-                    }
+                    n0 < 0 || plane[n0].Mark == SweepMark.Clear ||
+                    n1 < 0 || plane[n1].Mark == SweepMark.Clear ||
+                    n2 < 0 || plane[n2].Mark == SweepMark.Clear ||
+                    n3 < 0 || plane[n3].Mark == SweepMark.Clear;
 
-                    SweepPlanePoint pt = sweepPlane[activeInteriorPt.i, activeInteriorPt.k];
-                    //Then, set this point to be marked clear in the sweepPlane
-                    pt.mark = SweepPlanePoint.MarkingType.Clear;
-                    pt.ductingParts = false;
-                    pt.part = null;
+                ref SweepCell cur = ref plane[cellIdx];
+                if (remove)
+                {
+                    if (n0 >= 0 && plane[n0].Mark == SweepMark.InactiveInterior)
+                        WakeInactiveNeighbor(n0, plane, activeIdx, ref activeCount, inactiveList, inactivePos, ref inactiveCount);
+                    if (n1 >= 0 && plane[n1].Mark == SweepMark.InactiveInterior)
+                        WakeInactiveNeighbor(n1, plane, activeIdx, ref activeCount, inactiveList, inactivePos, ref inactiveCount);
+                    if (n2 >= 0 && plane[n2].Mark == SweepMark.InactiveInterior)
+                        WakeInactiveNeighbor(n2, plane, activeIdx, ref activeCount, inactiveList, inactivePos, ref inactiveCount);
+                    if (n3 >= 0 && plane[n3].Mark == SweepMark.InactiveInterior)
+                        WakeInactiveNeighbor(n3, plane, activeIdx, ref activeCount, inactiveList, inactivePos, ref inactiveCount);
+
+                    cur.Mark = SweepMark.Clear;
+                    cur.DuctingParts = false;
+                    cur.PartIdx = 0;
                 }
                 else
                 {
-                    //If it's surrounded by other points, it's inactive; add it to that list
-                    if (activeInteriorPt.mark == SweepPlanePoint.MarkingType.ActivePassedThroughInternalShell)
+                    if (cur.Mark == SweepMark.ActivePassedThroughInternalShell)
                     {
-                        if (activeInteriorPt.ductingParts)
+                        if (cur.DuctingParts)
                         {
-                            if (activeInteriorPt.jLastInactive < j)
-                                for (int mJ = activeInteriorPt.jLastInactive; mJ < j; mJ++)
-                                    //used to make sure that internal part boundaries for cargo bays don't result in dips in cross-section
-                                    SetVoxelPointNoLock(activeInteriorPt.i,
-                                                        mJ,
-                                                        activeInteriorPt.k,
-                                                        activeInteriorPt.part);
+                            if (cur.JLastInactive < j)
+                                for (int mJ = cur.JLastInactive; mJ < j; mJ++)
+                                    SetVoxelPointByPartIndexNoLock(ci, mJ, ck, cur.PartIdx);
                             else
-                                for (int mJ = lastJ; mJ <= activeInteriorPt.jLastInactive; mJ++)
-                                    //used to make sure that internal part boundaries for cargo bays don't result in dips in cross-section
-                                    SetVoxelPointNoLock(activeInteriorPt.i,
-                                                        mJ,
-                                                        activeInteriorPt.k,
-                                                        activeInteriorPt.part);
+                                for (int mJ = lastJ; mJ <= cur.JLastInactive; mJ++)
+                                    SetVoxelPointByPartIndexNoLock(ci, mJ, ck, cur.PartIdx);
                         }
                         else
                         {
-                            if (activeInteriorPt.jLastInactive < j)
-                                for (int mJ = activeInteriorPt.jLastInactive; mJ < j; mJ++)
-                                    //used to make sure that internal part boundaries for cargo bays don't result in dips in cross-section
-                                    SetVoxelPointNoLock(activeInteriorPt.i, mJ, activeInteriorPt.k);
+                            if (cur.JLastInactive < j)
+                                for (int mJ = cur.JLastInactive; mJ < j; mJ++)
+                                    SetVoxelPointNoLock(ci, mJ, ck);
                             else
-                                for (int mJ = lastJ; mJ <= activeInteriorPt.jLastInactive; mJ++)
-                                    //used to make sure that internal part boundaries for cargo bays don't result in dips in cross-section
-                                    SetVoxelPointNoLock(activeInteriorPt.i, mJ, activeInteriorPt.k);
+                                for (int mJ = lastJ; mJ <= cur.JLastInactive; mJ++)
+                                    SetVoxelPointNoLock(ci, mJ, ck);
                         }
                     }
 
-                    activeInteriorPt.mark = SweepPlanePoint.MarkingType.InactiveInterior;
-                    activeInteriorPt.ductingParts = false;
-                    inactiveInteriorPts.Add(activeInteriorPt);
+                    cur.Mark = SweepMark.InactiveInterior;
+                    cur.DuctingParts = false;
+                    if (inactivePos[cellIdx] < 0)
+                    {
+                        inactivePos[cellIdx] = inactiveCount;
+                        inactiveList[inactiveCount++] = cellIdx;
+                    }
                 }
             }
 
-            activePts.Clear(); //Clear activePts every iteration
+            ws.InactiveCount = inactiveCount;
 
-            //Any remaining inactive interior pts are guaranteed to be on the inside of the vehicle
-            foreach (SweepPlanePoint inactivePt in inactiveInteriorPts)
-                //Get each and update the voxel accordingly
-                SetVoxelPointNoLock(inactivePt.i, j, inactivePt.k, inactivePt.part);
+            // Pass 3: fill all remaining inactive interior points
+            for (int idx = 0; idx < inactiveCount; idx++)
+            {
+                int cellIdx = inactiveList[idx];
+                int ci = cellIdx / zLen;
+                int ck = cellIdx - ci * zLen;
+                SetVoxelPointByPartIndexNoLock(ci, j, ck, plane[cellIdx].PartIdx);
+            }
         }
 
-        private class SweepPlanePoint
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void WakeInactiveNeighbor(
+            int nIdx,
+            SweepCell[] plane,
+            int[] activeIdx,
+            ref int activeCount,
+            int[] inactiveList,
+            int[] inactivePos,
+            ref int inactiveCount
+        )
         {
-            public enum MarkingType
+            int pos = inactivePos[nIdx];
+            if (pos >= 0)
             {
-                VoxelShell,
-                VoxelShellPreviouslyInterior,
-                Active,
-                ActivePassedThroughInternalShell,
-                InactiveInterior,
-                Clear
+                int last = inactiveList[--inactiveCount];
+                inactiveList[pos] = last;
+                inactivePos[last] = pos;
+                inactivePos[nIdx] = -1;
             }
 
-            public readonly int i;
-            public readonly int k;
-            public Part part;
-            public int jLastInactive;
-            public bool ductingParts;
+            plane[nIdx].Mark = SweepMark.Active;
+            activeIdx[activeCount++] = nIdx;
+        }
 
-            public MarkingType mark = MarkingType.VoxelShell;
+        private static class SweepMark
+        {
+            public const byte Clear = 0;
+            public const byte VoxelShell = 1;
+            public const byte VoxelShellPreviouslyInterior = 2;
+            public const byte Active = 3;
+            public const byte ActivePassedThroughInternalShell = 4;
+            public const byte InactiveInterior = 5;
+        }
 
-            public SweepPlanePoint(Part part, int i, int k)
+        private struct SweepCell
+        {
+            public ushort PartIdx;
+            public byte Mark;
+            public bool DuctingParts;
+            public int JLastInactive;
+        }
+
+        private sealed class SweepWorkspace
+        {
+            public SweepCell[] Plane = Array.Empty<SweepCell>();
+            public int[] ActiveIdx = Array.Empty<int>();
+            public int[] InactiveList = Array.Empty<int>();
+            public int[] InactivePos = Array.Empty<int>();
+            public int InactiveCount;
+
+            public void EnsureCapacity(int cellTotal)
             {
-                this.i = i;
-                this.k = k;
-                this.part = part;
+                if (Plane.Length < cellTotal)
+                {
+                    Plane = new SweepCell[cellTotal];
+                    ActiveIdx = new int[cellTotal];
+                    InactiveList = new int[cellTotal];
+                    InactivePos = new int[cellTotal];
+                }
+                for (int i = 0; i < cellTotal; i++)
+                    InactivePos[i] = -1;
+                InactiveCount = 0;
             }
 
-            public void Clear()
+            public void Reset(int cellTotal)
             {
-                jLastInactive = 0;
-                mark = MarkingType.Clear;
-                ductingParts = false;
-                part = null;
+                int n = Math.Min(cellTotal, Plane.Length);
+                Array.Clear(Plane, 0, n);
+                InactiveCount = 0;
             }
         }
 

@@ -1,5 +1,5 @@
 /*
-Ferram Aerospace Research v0.17.0.0 "Maxwell"
+Ferram Aerospace Research v0.17.0.0 "Maxwell" (FAR Redux)
 =========================
 Aerodynamics model for Kerbal Space Program
 
@@ -19,32 +19,13 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 
    You should have received a copy of the GNU General Public License
    along with Ferram Aerospace Research.  If not, see <http://www.gnu.org/licenses/>.
-
-   Serious thanks:		a.g., for tons of bugfixes and code-refactorings
-				stupid_chris, for the RealChuteLite implementation
-            			Taverius, for correcting a ton of incorrect values
-				Tetryds, for finding lots of bugs and issues and not letting me get away with them, and work on example crafts
-            			sarbian, for refactoring code for working with MechJeb, and the Module Manager updates
-            			ialdabaoth (who is awesome), who originally created Module Manager
-                        	Regex, for adding RPM support
-				DaMichel, for some ferramGraph updates and some control surface-related features
-            			Duxwing, for copy editing the readme
-
-   CompatibilityChecker by Majiir, BSD 2-clause http://opensource.org/licenses/BSD-2-Clause
-
-   Part.cfg changes powered by sarbian & ialdabaoth's ModuleManager plugin; used with permission
-	http://forum.kerbalspaceprogram.com/threads/55219
-
-   ModularFLightIntegrator by Sarbian, Starwaster and Ferram4, MIT: http://opensource.org/licenses/MIT
-	http://forum.kerbalspaceprogram.com/threads/118088
-
-   Toolbar integration powered by blizzy78's Toolbar plugin; used with permission
-	http://forum.kerbalspaceprogram.com/threads/60863
  */
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using FerramAerospaceResearch.Geometry;
+using FerramAerospaceResearch.Geometry.Voxel;
 using UnityEngine;
 
 namespace FerramAerospaceResearch.FARPartGeometry
@@ -67,19 +48,47 @@ namespace FerramAerospaceResearch.FARPartGeometry
         }
     }
 
+    /// <summary>
+    /// Flat 8x8x8 voxel chunk storing 512 blittable VoxelCell structs (6 KB total, zero per-voxel GC objects or pointers).
+    /// </summary>
     internal class VoxelChunk
     {
-        private readonly PartSizePair[] voxelPoints;
-        private Dictionary<Part, VoxelOwnerRank> partPriorities;
+        internal const int CellCount = 512;
 
-        /// <summary>8-bit subvoxels (high-res) rather than 4-bit: fixed for the chunk's life.</summary>
-        public bool HighRes { get; }
+        internal readonly VoxelCell[] cells = new VoxelCell[CellCount];
+        private Part[] partTable;
+        private VoxelOwnerRankData[] partRanks;
+        private Dictionary<Part, ushort> partToIndex;
+
+        /// <summary>8-bit subvoxels (high-res) rather than 4-bit.</summary>
+        public bool HighRes { get; private set; }
 
         private double _size;
-
         private Vector3d lowerCorner;
         private int offset;
 
+        public VoxelChunk(
+            double size,
+            Vector3d lowerCorner,
+            int iOffset,
+            int jOffset,
+            int kOffset,
+            Part[] partTable,
+            VoxelOwnerRankData[] partRanks,
+            Dictionary<Part, ushort> partToIndex,
+            bool usePartSize256
+        )
+        {
+            _size = size;
+            offset = iOffset + 8 * jOffset + 64 * kOffset;
+            HighRes = usePartSize256;
+            this.lowerCorner = lowerCorner;
+            this.partTable = partTable;
+            this.partRanks = partRanks;
+            this.partToIndex = partToIndex;
+        }
+
+        // Legacy/benchmark compatibility overload
         public VoxelChunk(
             double size,
             Vector3d lowerCorner,
@@ -92,76 +101,117 @@ namespace FerramAerospaceResearch.FARPartGeometry
         {
             _size = size;
             offset = iOffset + 8 * jOffset + 64 * kOffset;
-            voxelPoints = new PartSizePair[512];
             HighRes = usePartSize256;
-            if (usePartSize256)
-                for (int i = 0; i < voxelPoints.Length; i++)
-                    voxelPoints[i] = new PartSizePair8Bit();
-            else
-                for (int i = 0; i < voxelPoints.Length; i++)
-                    voxelPoints[i] = new PartSizePair4Bit();
-
-
             this.lowerCorner = lowerCorner;
-            this.partPriorities = partPriorities;
+            if (partPriorities != null && partPriorities.Count > 0)
+            {
+                int count = partPriorities.Count;
+                partTable = new Part[count + 1];
+                partRanks = new VoxelOwnerRankData[count + 1];
+                partRanks[0] = VoxelOwnerRankData.None;
+                partToIndex = new Dictionary<Part, ushort>(count, ObjectReferenceEqualityComparer<Part>.Default);
+                ushort id = 1;
+                foreach (KeyValuePair<Part, VoxelOwnerRank> kv in partPriorities)
+                {
+                    partTable[id] = kv.Key;
+                    partRanks[id] = new VoxelOwnerRankData(kv.Value.Priority, kv.Value.Order, kv.Value.Wing);
+                    partToIndex[kv.Key] = id;
+                    id++;
+                }
+            }
         }
 
-        // ReSharper disable ParameterHidesMember -> update member values
         public void SetChunk(
             double size,
             Vector3d lowerCorner,
             int iOffset,
             int jOffset,
             int kOffset,
-            Dictionary<Part, VoxelOwnerRank> partPriorities
+            Part[] partTable,
+            VoxelOwnerRankData[] partRanks,
+            Dictionary<Part, ushort> partToIndex,
+            bool usePartSize256
         )
         {
             _size = size;
             offset = iOffset + 8 * jOffset + 64 * kOffset;
+            HighRes = usePartSize256;
             this.lowerCorner = lowerCorner;
-            this.partPriorities = partPriorities;
-            // ReSharper restore ParameterHidesMember
+            this.partTable = partTable;
+            this.partRanks = partRanks;
+            this.partToIndex = partToIndex;
         }
 
         public void ClearChunk()
         {
-            //_size = 0;
             offset = 0;
             lowerCorner = Vector3d.zero;
-            foreach (PartSizePair voxelPoint in voxelPoints)
-                voxelPoint.Clear();
-
-            partPriorities = null;
+            Array.Clear(cells, 0, CellCount);
+            partTable = null;
+            partRanks = null;
+            partToIndex = null;
         }
 
-        //Use when locking is unnecessary and only to change size, not part
+        // Fast O(1) no-lock write for size only (used by SolidifyLoop)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetVoxelPointGlobalIndexNoLock(
             int zeroBaseIndex,
             byte location,
             VoxelOrientationPlane plane = VoxelOrientationPlane.FILL_VOXEL
         )
         {
-            zeroBaseIndex -= offset;
-            voxelPoints[zeroBaseIndex].SetPlaneLocation(plane, location);
+            cells[zeroBaseIndex - offset].SetPlaneLocation((byte)plane, location);
         }
 
-        //Use when certain that locking is unnecessary and need to fill the location
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // public void SetVoxelPointPartOnlyGlobalIndexNoLock(int zeroBaseIndex, Part p)
-        // {
-        //     zeroBaseIndex -= offset;
-        //     SetPart(p, zeroBaseIndex, VoxelOrientationPlane.NONE, 0);
-        // }
+        // Fast O(1) no-lock write using compact partIndex (zero Dictionary lookup)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetVoxelPointByPartIndexNoLock(
+            int zeroBaseIndex,
+            ushort partIndex,
+            byte location,
+            byte plane = VoxelPlane.FillVoxel
+        )
+        {
+            SetPartByIndex(partIndex, zeroBaseIndex - offset, plane, location);
+        }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public void SetVoxelPointPartOnlyGlobalIndexNoLock(int i, int j, int k, Part p)
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-        //     SetPart(p, index, VoxelOrientationPlane.NONE, 0);
-        // }
+        // Fast locked write using compact partIndex (zero Dictionary lookup)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetVoxelPointByPartIndex(
+            int zeroBaseIndex,
+            ushort partIndex,
+            byte location,
+            byte plane = VoxelPlane.FillVoxel
+        )
+        {
+            int idx = zeroBaseIndex - offset;
+            lock (cells)
+            {
+                SetPartByIndex(partIndex, idx, plane, location);
+            }
+        }
 
-        //Use when certain that locking is unnecessary and need to fill the location
+        // Batch locked write: acquires chunk lock once for a contiguous run of hits in this chunk
+        public void ApplyWriteBatch(
+            VoxelWrite[] writes,
+            int start,
+            int end,
+            ushort partIndex
+        )
+        {
+            int off = offset;
+            lock (cells)
+            {
+                for (int w = start; w < end; w++)
+                {
+                    ref VoxelWrite hit = ref writes[w];
+                    int idx = hit.I + 8 * hit.J + 64 * hit.K - off;
+                    SetPartByIndex(partIndex, idx, hit.Plane, hit.Location);
+                }
+            }
+        }
+
+        // Legacy Part-based overloads (for tests / benchmarks)
         public void SetVoxelPointGlobalIndexNoLock(
             int zeroBaseIndex,
             Part p,
@@ -169,26 +219,10 @@ namespace FerramAerospaceResearch.FARPartGeometry
             VoxelOrientationPlane plane = VoxelOrientationPlane.FILL_VOXEL
         )
         {
-            zeroBaseIndex -= offset;
-            SetPart(p, zeroBaseIndex, plane, location);
+            ushort partIndex = ResolvePartIndex(p);
+            SetPartByIndex(partIndex, zeroBaseIndex - offset, (byte)plane, location);
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public void SetVoxelPointGlobalIndexNoLock(
-        //     int i,
-        //     int j,
-        //     int k,
-        //     Part p,
-        //     byte location,
-        //     VoxelOrientationPlane plane = VoxelOrientationPlane.FILL_VOXEL
-        // )
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-        //     SetPart(p, index, plane, location);
-        // }
-
-        //Sets point and ensures that includedParts includes p
         public void SetVoxelPointGlobalIndex(
             int zeroBaseIndex,
             Part p,
@@ -196,100 +230,94 @@ namespace FerramAerospaceResearch.FARPartGeometry
             VoxelOrientationPlane plane = VoxelOrientationPlane.FILL_VOXEL
         )
         {
-            zeroBaseIndex -= offset;
-
-            lock (voxelPoints)
+            ushort partIndex = ResolvePartIndex(p);
+            int idx = zeroBaseIndex - offset;
+            lock (cells)
             {
-                SetPart(p, zeroBaseIndex, plane, location);
+                SetPartByIndex(partIndex, idx, (byte)plane, location);
             }
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public void SetVoxelPointGlobalIndex(
-        //     int i,
-        //     int j,
-        //     int k,
-        //     Part p,
-        //     byte location,
-        //     VoxelOrientationPlane plane = VoxelOrientationPlane.FILL_VOXEL
-        // )
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-
-        //     lock (voxelPoints)
-        //     {
-        //         SetPart(p, index, plane, location);
-        //     }
-        // }
-
-        private void SetPart(Part p, int index, VoxelOrientationPlane plane, byte location)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ushort ResolvePartIndex(Part p)
         {
-            PartSizePair pair = voxelPoints[index];
-            pair.SetPlaneLocation(plane, location);
-            if (p is null)
+            if (p is null || partToIndex is null)
+                return 0;
+            return partToIndex.TryGetValue(p, out ushort id) ? id : (ushort)0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetPartByIndex(ushort partIdx, int index, byte plane, byte location)
+        {
+            ref VoxelCell cell = ref cells[index];
+            cell.SetPlaneLocation(plane, location);
+            if (partIdx == 0)
                 return;
 
-            // The voxel goes to the best claim on it, whatever order the claims come in: the shells of different parts
-            // are voxelized on different threads, and the first or last writer winning made a voxel two parts share
-            // change hands from one voxelization to the next (issue 198)
-            Part owner = pair.part;
-            if (ReferenceEquals(owner, p))
+            ushort ownerIdx = cell.PartIndex;
+            if (ownerIdx == partIdx)
             {
-                if (location > pair.ownerLocation)
-                    pair.ownerLocation = location;
+                if (location > cell.OwnerLocation)
+                    cell.OwnerLocation = location;
                 return;
             }
 
-            VoxelOwnerRank rank = Rank(p), ownerRank = owner is null ? VoxelOwnerRank.None : Rank(owner);
-            if (owner is null || Outranks(rank, location, ownerRank, pair.ownerLocation))
+            VoxelOwnerRankData[] ranks = partRanks;
+            VoxelOwnerRankData rank = ranks != null && partIdx < ranks.Length ? ranks[partIdx] : VoxelOwnerRankData.None;
+            VoxelOwnerRankData ownerRank = ownerIdx != 0 && ranks != null && ownerIdx < ranks.Length
+                                               ? ranks[ownerIdx]
+                                               : VoxelOwnerRankData.None;
+
+            if (ownerIdx == 0 || Outranks(rank, location, ownerRank, cell.OwnerLocation))
             {
-                // a wing panel losing the voxel keeps its claim on it
-                if (!(owner is null) && ownerRank.Wing)
-                    ClaimForWing(pair, owner, ownerRank, pair.ownerLocation);
-                pair.part = p;
-                pair.ownerLocation = location;
+                if (ownerIdx != 0 && ownerRank.Wing != 0)
+                    ClaimForWing(ref cell, ownerIdx, ownerRank, cell.OwnerLocation, ranks);
+                cell.PartIndex = partIdx;
+                cell.OwnerLocation = location;
             }
-            else if (rank.Wing)
+            else if (rank.Wing != 0)
             {
-                ClaimForWing(pair, p, rank, location);
+                ClaimForWing(ref cell, partIdx, rank, location, ranks);
             }
         }
 
-        /// <summary>
-        ///     A wing panel's claim on a voxel another part owns (a hinge or a pad on the panel, thicker in it): the deepest
-        ///     claim, then the one earlier in the part list, whatever order they come in. Counted for the panel's exposure
-        ///     with FARDebugValues.wingSharedVoxels (VehicleVoxel.DetermineIfPartGetsForcesAndAreas); the voxel's owner and
-        ///     the body's shape are as before
-        /// </summary>
-        private void ClaimForWing(PartSizePair pair, Part wing, VoxelOwnerRank rank, byte location)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ClaimForWing(
+            ref VoxelCell cell,
+            ushort wingIdx,
+            VoxelOwnerRankData rank,
+            byte location,
+            VoxelOwnerRankData[] ranks
+        )
         {
-            Part held = pair.wing;
-            if (ReferenceEquals(held, wing))
+            ushort held = cell.WingIndex;
+            if (held == wingIdx)
             {
-                if (location > pair.wingLocation)
-                    pair.wingLocation = location;
+                if (location > cell.WingLocation)
+                    cell.WingLocation = location;
                 return;
             }
 
-            if (held is null || location > pair.wingLocation ||
-                location == pair.wingLocation && rank.Order < Rank(held).Order)
+            if (held == 0 || location > cell.WingLocation)
             {
-                pair.wing = wing;
-                pair.wingLocation = location;
+                cell.WingIndex = wingIdx;
+                cell.WingLocation = location;
+                return;
+            }
+
+            if (location == cell.WingLocation)
+            {
+                int heldOrder = ranks != null && held < ranks.Length ? ranks[held].Order : int.MaxValue;
+                if (rank.Order < heldOrder)
+                {
+                    cell.WingIndex = wingIdx;
+                    cell.WingLocation = location;
+                }
             }
         }
 
-        private VoxelOwnerRank Rank(Part p)
-        {
-            return partPriorities.TryGetValue(p, out VoxelOwnerRank rank) ? rank : VoxelOwnerRank.None;
-        }
-
-        /// <summary>
-        ///     Whether a claim on a voxel beats another: the part with the higher priority, then the one reaching further
-        ///     into the voxel, then the one earlier in the vessel's part list
-        /// </summary>
-        private static bool Outranks(VoxelOwnerRank a, byte aLocation, VoxelOwnerRank b, byte bLocation)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool Outranks(VoxelOwnerRankData a, byte aLocation, VoxelOwnerRankData b, byte bLocation)
         {
             if (a.Priority != b.Priority)
                 return a.Priority > b.Priority;
@@ -298,66 +326,57 @@ namespace FerramAerospaceResearch.FARPartGeometry
             return a.Order < b.Order;
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public bool VoxelPointExistsLocalIndex(int zeroBaseIndex)
-        // {
-        //     return voxelPoints[zeroBaseIndex].GetSize() > 0;
-        // }
-
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public bool VoxelPointExistsLocalIndex(int i, int j, int k)
-        // {
-        //     int index = i + 8 * j + 64 * k;
-        //     return voxelPoints[index].GetSize() > 0;
-        // }
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool VoxelPointExistsGlobalIndex(int zeroBaseIndex)
         {
-            return voxelPoints[zeroBaseIndex - offset].GetSize() > 0;
+            return cells[zeroBaseIndex - offset].HasVolume();
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public bool VoxelPointExistsGlobalIndex(int i, int j, int k)
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-        //     return voxelPoints[index].GetSize() > 0;
-        // }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ushort GetVoxelPartIndexGlobalIndex(int zeroBaseIndex)
+        {
+            return cells[zeroBaseIndex - offset].PartIndex;
+        }
 
-
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Part GetVoxelPartGlobalIndex(int zeroBaseIndex)
         {
-            int index = zeroBaseIndex - offset;
-            Part p = voxelPoints[index].part;
-            return p;
+            ushort idx = cells[zeroBaseIndex - offset].PartIndex;
+            return idx != 0 && partTable != null ? partTable[idx] : null;
         }
 
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public Part GetVoxelPartGlobalIndex(int i, int j, int k)
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-        //     Part p = voxelPoints[index].part;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ref VoxelCell GetVoxelCellRefGlobalIndex(int zeroBaseIndex)
+        {
+            return ref cells[zeroBaseIndex - offset];
+        }
 
-        //     return p;
-        // }
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public float GetVoxelSizeGlobalIndex(int zeroBaseIndex)
+        {
+            return cells[zeroBaseIndex - offset].GetSize(HighRes);
+        }
 
+        /// <summary>
+        /// Compatibility snapshot wrapper for reflection tests (e.g. KspTests.RealAircraftTests).
+        /// Hot paths inside VehicleVoxel use GetVoxelCellRefGlobalIndex directly with zero allocations.
+        /// </summary>
         public PartSizePair GetVoxelPartSizePairGlobalIndex(int zeroBaseIndex)
         {
-            int index = zeroBaseIndex - offset;
-            return voxelPoints[index];
+            ref VoxelCell c = ref cells[zeroBaseIndex - offset];
+            PartSizePair pair = HighRes ? (PartSizePair)new PartSizePair8Bit() : new PartSizePair4Bit();
+            pair.part = c.PartIndex != 0 && partTable != null ? partTable[c.PartIndex] : null;
+            pair.ownerLocation = c.OwnerLocation;
+            pair.wing = c.WingIndex != 0 && partTable != null ? partTable[c.WingIndex] : null;
+            pair.wingLocation = c.WingLocation;
+            if (c.XPlaneUp != 0) pair.SetPlaneLocation(VoxelOrientationPlane.X_UP, c.XPlaneUp);
+            if (c.XPlaneDown != 0) pair.SetPlaneLocation(VoxelOrientationPlane.X_DOWN, c.XPlaneDown);
+            if (c.YPlaneUp != 0) pair.SetPlaneLocation(VoxelOrientationPlane.Y_UP, c.YPlaneUp);
+            if (c.YPlaneDown != 0) pair.SetPlaneLocation(VoxelOrientationPlane.Y_DOWN, c.YPlaneDown);
+            if (c.ZPlaneUp != 0) pair.SetPlaneLocation(VoxelOrientationPlane.Z_UP, c.ZPlaneUp);
+            if (c.ZPlaneDown != 0) pair.SetPlaneLocation(VoxelOrientationPlane.Z_DOWN, c.ZPlaneDown);
+            return pair;
         }
-
-        // Unused: nothing in FAR calls it (commented out after the test suite's coverage run)
-        // // ReSharper disable once UnusedMember.Global
-        // public PartSizePair GetVoxelPartSizePairGlobalIndex(int i, int j, int k)
-        // {
-        //     int index = i + 8 * j + 64 * k - offset;
-
-        //     return voxelPoints[index];
-        // }
 
         public void VisualizeVoxels<T>(
             Matrix4x4 vesselLocalToWorldMatrix,
@@ -366,14 +385,19 @@ namespace FerramAerospaceResearch.FARPartGeometry
             T builder
         ) where T : IDebugVoxelMeshBuilder<DebugVoxel>
         {
+            Part[] parts = partTable;
+            bool highRes = HighRes;
             for (int i = 0; i < 8; i++)
                 for (int j = 0; j < 8; j++)
                     for (int k = 0; k < 8; k++)
                     {
-                        PartSizePair pair = voxelPoints[i + 8 * j + 64 * k];
-                        if (pair.part is null)
+                        ref VoxelCell cell = ref cells[i + 8 * j + 64 * k];
+                        if (cell.PartIndex == 0 || parts == null)
                             continue;
-                        double elementSize = pair.GetSize();
+                        Part part = parts[cell.PartIndex];
+                        if (part is null)
+                            continue;
+                        double elementSize = cell.GetSize(highRes);
                         if (elementSize > 1)
                             elementSize = 1;
 
@@ -382,7 +406,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
                             new DebugVoxel(vesselLocalToWorldMatrix.MultiplyPoint3x4(lowerCorner +
                                                new Vector3d(i, j, k) * _size),
                                            (float)elementSize,
-                                           tint.GetOrAdd(pair.part));
+                                           tint.GetOrAdd(part));
                         voxelMesh.Add(builder, vx);
                     }
         }

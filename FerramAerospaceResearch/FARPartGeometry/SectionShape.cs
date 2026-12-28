@@ -110,24 +110,32 @@ namespace FerramAerospaceResearch.FARPartGeometry
                     return;
             }
 
-            float fill = (float)Math.Min(size, 1.0);
-            if (fill <= 0)
+            AddUnchecked(location.x, location.y, location.z, size);
+        }
+
+        /// <summary>Fast-path add when caller has already checked part exclusion via a precomputed bool[] table.</summary>
+        public void AddUnchecked(float locX, float locY, float locZ, double size)
+        {
+            float fill = (float)(size > 1.0 ? 1.0 : size);
+            if (fill <= 0f)
                 return;
             Cells += fill;
-            sumLocation += (Vector3d)location * fill;
-            int cx = (int)Math.Round(location.x) + offset, cy = (int)Math.Round(location.y) + offset;
+            sumLocation.x += locX * fill;
+            sumLocation.y += locY * fill;
+            sumLocation.z += locZ * fill;
+            int cx = (int)Math.Round(locX) + offset, cy = (int)Math.Round(locY) + offset;
             if (cx < 0 || cx >= xLo.Length || cy < 0 || cy >= yLo.Length)
                 return;
-            float gap = 1 - fill;
-            float lo = location.y - 0.5f + gap, hi = location.y + 0.5f - gap;
-            if (xFill[cx] <= 0)
+            float gap = 1f - fill;
+            float lo = locY - 0.5f + gap, hi = locY + 0.5f - gap;
+            if (xFill[cx] <= 0f)
                 touchedX.Add(cx);
             if (lo < xLo[cx]) xLo[cx] = lo;
             if (hi > xHi[cx]) xHi[cx] = hi;
             if (fill > xFill[cx]) xFill[cx] = fill;
-            lo = location.x - 0.5f + gap;
-            hi = location.x + 0.5f - gap;
-            if (yFill[cy] <= 0)
+            lo = locX - 0.5f + gap;
+            hi = locX + 0.5f - gap;
+            if (yFill[cy] <= 0f)
                 touchedY.Add(cy);
             if (lo < yLo[cy]) yLo[cy] = lo;
             if (hi > yHi[cy]) yHi[cy] = hi;

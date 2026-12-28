@@ -7,7 +7,9 @@ using System.Threading;
 using ferram4;
 using FerramAerospaceResearch.FARAeroComponents;
 using FerramAerospaceResearch.FARPartGeometry;
+using FerramAerospaceResearch.Geometry.Voxel;
 using FerramAerospaceResearch.Threading;
+using Unity.Mathematics;
 using UnityEngine;
 using Xunit;
 using Xunit.Abstractions;
@@ -112,7 +114,7 @@ namespace FerramAerospaceResearch.UnitTests
                     chunks[i].ClearChunk();
             });
 
-            // 3. VoxelChunk write + GetSize hot loop (512,000 voxels, 8-bit subvoxel)
+            // 3. VoxelChunk write + GetSize hot loop (512,000 voxels, 8-bit subvoxel, new flat value-type path)
             Measure("VoxelChunk_WriteAndGetSize_512k", 2, 10, () =>
             {
                 double sum = 0;
@@ -121,8 +123,8 @@ namespace FerramAerospaceResearch.UnitTests
                     VoxelChunk ch = chunks[c];
                     for (int v = 0; v < 512; v++)
                     {
-                        ch.SetVoxelPointGlobalIndex(v, null, (byte)(128 + (v & 127)), VoxelOrientationPlane.X_UP);
-                        sum += ch.GetVoxelPartSizePairGlobalIndex(v).GetSize();
+                        ch.SetVoxelPointByPartIndex(v, 0, (byte)(128 + (v & 127)), VoxelPlane.XUp);
+                        sum += ch.GetVoxelSizeGlobalIndex(v);
                     }
                 }
                 sink += sum;
@@ -326,6 +328,81 @@ namespace FerramAerospaceResearch.UnitTests
             {
                 mainThreadProp.SetValue(null, savedMain2);
             }
+
+            // 12. VoxelBurstKernels TransformBasis (16,384 verts) & RasterizeMeshTriangles (4,096 tris)
+            var meshVerts = new Vector3[16384];
+            var meshOutVerts = new Vector3[16384];
+            for (int i = 0; i < meshVerts.Length; i++)
+                meshVerts[i] = new Vector3((i & 63) * 0.1f, ((i >> 6) & 63) * 0.1f, (i >> 12) * 0.5f);
+            float4x4 xformMat = float4x4.TRS(
+                new float3(1f, 2f, 3f),
+                quaternion.EulerXYZ(0.26f, 0.52f, 0.79f),
+                new float3(1f, 1f, 1f));
+            Measure("VoxelKernel_TransformBasis_16kVerts", 2, 20, () =>
+            {
+                unsafe
+                {
+                    fixed (Vector3* src = meshVerts)
+                    fixed (Vector3* dst = meshOutVerts)
+                    {
+                        VoxelBurstKernels.TransformBasis((float3*)src, (float3*)dst, meshVerts.Length, ref xformMat,
+                                                         out float3 lo, out float3 hi, out _);
+                        sink += lo.x + hi.z;
+                    }
+                }
+            });
+
+            var cylVerts = new Vector3[(rings + 1) * segs];
+            var cylTris = new int[triCount * 3];
+            for (int r = 0; r <= rings; r++)
+            {
+                float y = r * 0.25f;
+                for (int s = 0; s < segs; s++)
+                {
+                    float a = (float)(2 * Math.PI * s / segs);
+                    cylVerts[r * segs + s] = new Vector3(Mathf.Cos(a) + 2f, y + 1f, Mathf.Sin(a) + 2f);
+                }
+            }
+            int ti = 0;
+            for (int r = 0; r < rings; r++)
+            {
+                for (int s = 0; s < segs; s++)
+                {
+                    int sNext = (s + 1) % segs;
+                    int v00 = r * segs + s, v10 = r * segs + sNext;
+                    int v01 = (r + 1) * segs + s, v11 = (r + 1) * segs + sNext;
+                    cylTris[ti++] = v00; cylTris[ti++] = v10; cylTris[ti++] = v01;
+                    cylTris[ti++] = v10; cylTris[ti++] = v11; cylTris[ti++] = v01;
+                }
+            }
+            var writeBuf = new VoxelWrite[16384];
+            double3 rastCorner = new double3(0, 0, 0);
+            Measure("VoxelKernel_Rasterize_4096Tris", 2, 10, () =>
+            {
+                double area = 0, axisArea = 0;
+                int totalWrites = 0;
+                int start = 0;
+                unsafe
+                {
+                    fixed (Vector3* vPtr = cylVerts)
+                    fixed (int* tPtr = cylTris)
+                    fixed (VoxelWrite* wPtr = writeBuf)
+                    {
+                        while (start < cylTris.Length)
+                        {
+                            int next = VoxelBurstKernels.RasterizeMeshTriangles(
+                                (float3*)vPtr, tPtr, start, cylTris.Length,
+                                ref rastCorner, 4.0, 64, 96, 64, 1, 255.0,
+                                wPtr, writeBuf.Length, out int n,
+                                ref area, ref axisArea);
+                            totalWrites += n;
+                            if (next <= start) break;
+                            start = next;
+                        }
+                    }
+                }
+                sink += totalWrites + area + axisArea;
+            });
 
             Assert.False(double.IsNaN(sink) || double.IsInfinity(sink));
         }

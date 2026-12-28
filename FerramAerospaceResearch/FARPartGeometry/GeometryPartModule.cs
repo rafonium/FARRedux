@@ -707,10 +707,23 @@ namespace FerramAerospaceResearch.FARPartGeometry
                 List<GeometryMesh> meshes = meshDataList;
                 _meshesToUpdate = meshes.Count;
                 List<GeometryMesh> kept = null;   // a copy without the gone meshes, once there is one
+
+                // Precompute root & part as-built matrices ONCE per part instead of once per mesh
+                bool hasRootOrgInv = false;
+                Matrix4x4 rootOrgInv = Matrix4x4.identity;
+                Matrix4x4 partOrgMat = Matrix4x4.identity;
+                Part root = HighLogic.LoadedSceneIsFlight ? part?.vessel?.rootPart : null;
+                if (root != null)
+                {
+                    rootOrgInv = Matrix4x4.TRS(root.orgPos, root.orgRot, Vector3.one).inverse;
+                    partOrgMat = Matrix4x4.TRS(part.orgPos, part.orgRot, Vector3.one);
+                    hasRootOrgInv = true;
+                }
+
                 for (int i = 0; i < meshes.Count; ++i)
                 {
                     GeometryMesh mesh = meshes[i];
-                    if (mesh.TrySetThisToVesselMatrixForTransform())
+                    if (mesh.TrySetThisToVesselMatrixForTransform(hasRootOrgInv, in rootOrgInv, in partOrgMat))
                     {
                         mesh.TransformBasis(worldToVesselMatrix);
                         kept?.Add(mesh);
