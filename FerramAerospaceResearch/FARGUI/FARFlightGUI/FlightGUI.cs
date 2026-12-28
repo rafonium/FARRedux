@@ -548,6 +548,22 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
             showGUI = !showGUI;
         }
 
+        internal static bool ShowGUI
+        {
+            get => showGUI;
+            set
+            {
+                showGUI = value;
+                if (FARDebugAndSettings.FARDebugButtonStock && HighLogic.LoadedSceneIsFlight)
+                {
+                    if (showGUI)
+                        FARDebugAndSettings.FARDebugButtonStock.SetTrue(false);
+                    else
+                        FARDebugAndSettings.FARDebugButtonStock.SetFalse(false);
+                }
+            }
+        }
+
         // ReSharper disable once MemberCanBeMadeStatic.Local -> static does not work with GameEvents
         private void HideUI()
         {

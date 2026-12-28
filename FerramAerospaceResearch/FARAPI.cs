@@ -93,8 +93,101 @@ namespace FerramAerospaceResearch
 
         public static FlightGUI VesselFlightInfo(Vessel v)
         {
+            if (v == null || FlightGUI.vesselFlightGUI == null)
+                return null;
             FlightGUI.vesselFlightGUI.TryGetValue(v, out FlightGUI gui);
             return gui;
+        }
+
+        /// <summary>
+        ///     Returns or toggles visibility of FAR's in-flight GUI window.
+        /// </summary>
+        public static bool ToggleFlightGUI(bool? visible = null)
+        {
+            bool next = visible ?? !FlightGUI.ShowGUI;
+            FlightGUI.ShowGUI = next;
+            return next;
+        }
+
+        /// <summary>
+        ///     Returns whether FAR's in-flight GUI window is currently visible.
+        /// </summary>
+        public static bool IsFlightGUIVisible()
+        {
+            return FlightGUI.ShowGUI;
+        }
+
+        /// <summary>
+        ///     Reads all primary FAR flight telemetry fields in a single zero-allocation call for HUD integrators.
+        ///     statusCode: 0 = Nominal, 1 = HighQ, 2 = HighAoA/Sideslip, 3 = MinorStall, 4 = MajorStall.
+        /// </summary>
+        public static bool TryGetVesselFlightTelemetry(
+            Vessel v,
+            out double ias,
+            out double eas,
+            out double dynPres,
+            out double aoa,
+            out double sideslip,
+            out double cl,
+            out double cd,
+            out double refArea,
+            out double stallFrac,
+            out double termVel,
+            out double ballisticCoeff,
+            out double tsfc,
+            out int statusCode
+        )
+        {
+            FlightGUI gui = VesselFlightInfo(v);
+            if (gui == null)
+            {
+                ias = eas = dynPres = aoa = sideslip = cl = cd = refArea = stallFrac = termVel = ballisticCoeff = tsfc = 0.0;
+                statusCode = 0;
+                return false;
+            }
+
+            VesselFlightInfo info = gui.InfoParameters;
+            AirspeedSettingsGUI airspeed = gui.airSpeedGUI;
+            ias = airspeed != null ? airspeed.CalculateIAS() : 0.0;
+            eas = airspeed != null ? airspeed.CalculateEAS() : 0.0;
+            dynPres = info.dynPres;
+            aoa = info.aoA;
+            sideslip = info.sideslipAngle;
+            cl = info.liftCoeff;
+            cd = info.dragCoeff;
+            refArea = info.refArea;
+            stallFrac = info.stallFraction;
+            termVel = info.termVelEst;
+            ballisticCoeff = info.ballisticCoeff;
+            tsfc = info.tSFC;
+
+            if (dynPres < 0.01)
+                statusCode = 0;
+            else if (stallFrac > 0.5)
+                statusCode = 4;
+            else if (stallFrac > 0.005)
+                statusCode = 3;
+            else if ((Math.Abs(aoa) > 20.0 && Math.Abs(aoa) < 160.0) ||
+                     (Math.Abs(sideslip) > 20.0 && Math.Abs(sideslip) < 160.0))
+                statusCode = 2;
+            else if (dynPres > 40.0)
+                statusCode = 1;
+            else
+                statusCode = 0;
+
+            return true;
+        }
+
+        /// <summary>
+        ///     Monotonic aerodynamic model version for a vessel (bumped whenever voxelization or parts change).
+        ///     Trajectory predictors can poll this O(1) value before deciding whether to recapture a FARVesselSnapshot.
+        /// </summary>
+        public static long VesselAeroSnapshotVersion(Vessel vessel)
+        {
+            if (vessel == null)
+                return 0;
+            FARVesselAero vesselAero = vessel.GetComponent<FARVesselAero>();
+            return vesselAero == null ? 0 : vesselAero.SnapshotVersion;
         }
 
         public static double ActiveVesselIAS()

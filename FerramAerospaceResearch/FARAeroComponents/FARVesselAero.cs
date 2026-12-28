@@ -110,8 +110,10 @@ namespace FerramAerospaceResearch.FARAeroComponents
         private VesselIntakeRamDrag _vesselIntakeRamDrag;
         private readonly VesselHydrodynamics _hydrodynamics = new VesselHydrodynamics();
         internal VesselHydrodynamics Hydrodynamics => _hydrodynamics;
-        private CachedSimResults lastSimResults;
-        // Predictions can come from more than one thread; the memo is read and written whole under this lock.
+        private const int SimMemoSlots = 4;
+        private readonly CachedSimResults[] simMemoRing = new CachedSimResults[SimMemoSlots];
+        private int simMemoWriteIdx;
+        // Predictions can come from more than one thread; the ring is read and written under this lock.
         private readonly object lastSimResultsLock = new object();
 
         // At most this many passes over the wings in a prediction to bring them to a consistent state.
@@ -451,21 +453,25 @@ namespace FerramAerospaceResearch.FARAeroComponents
             }
 
             // The atmosphere depends on latitude, longitude and time (sun heating), custom or not.
-            CachedSimResults memo;
-            lock (lastSimResultsLock)
-                memo = lastSimResults;
             long modelVersion = SnapshotVersion;
             int atmosphereVersion = FARAtmosphere.Version;
             int forceModifierVersion = FARAeroPartModule.ForceModifierVersion;
-            if (memo.ModelVersion == modelVersion && memo.AtmosphereVersion == atmosphereVersion &&
-                memo.ForceModifierVersion == forceModifierVersion &&
-                velocityWorldVector.NearlyEqual(memo.VelocityVector) &&
-                position.NearlyEqual(memo.Position) &&
-                ut.NearlyEqual(memo.UT))
+            lock (lastSimResultsLock)
             {
-                aeroForce = memo.Force;
-                aeroTorque = memo.Torque;
-                return;
+                for (int i = 0; i < SimMemoSlots; i++)
+                {
+                    ref readonly CachedSimResults memo = ref simMemoRing[i];
+                    if (memo.ModelVersion == modelVersion && memo.AtmosphereVersion == atmosphereVersion &&
+                        memo.ForceModifierVersion == forceModifierVersion &&
+                        velocityWorldVector.NearlyEqual(memo.VelocityVector) &&
+                        position.NearlyEqual(memo.Position) &&
+                        ut.NearlyEqual(memo.UT))
+                    {
+                        aeroForce = memo.Force;
+                        aeroTorque = memo.Torque;
+                        return;
+                    }
+                }
             }
 
             //Calculate main gas properties (the game's temperature at the point, so the density is the game's)
@@ -562,8 +568,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
             }
 
             lock (lastSimResultsLock)
-                lastSimResults = new CachedSimResults(velocityWorldVector, position, ut, aeroForce, aeroTorque,
-                                                      modelVersion, atmosphereVersion, forceModifierVersion);
+            {
+                simMemoRing[simMemoWriteIdx] = new CachedSimResults(velocityWorldVector, position, ut, aeroForce, aeroTorque,
+                                                                    modelVersion, atmosphereVersion, forceModifierVersion);
+                simMemoWriteIdx = (simMemoWriteIdx + 1) & (SimMemoSlots - 1);
+            }
         }
 
         /// <summary>
