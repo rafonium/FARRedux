@@ -17,6 +17,7 @@ One job: maintain, optimize, build, test, and package **FAR Redux**, a drop-in K
 - Working (this run): `FerramAerospaceResearch/`, `FerramAerospaceResearch.Base/`, `ferramGraph/`
 - Working (this run): `GameData/FerramAerospaceResearch/`
 - Working (tests): `KspTests/FerramAerospaceResearch.UnitTests/`
+- Working (plan): `docs/OPTIMIZATION_PLAN.md`
 
 Do NOT load: sibling mods under `../`, workspace `../../dist/`, `Unity/`, or scratch `work/` directories.
 

@@ -23,16 +23,16 @@ namespace FerramAerospaceResearch
                 typeof(float),
                 new Serializer
                 {
-                    Parse = (string s, out object value) => TryParse<float>(s, out value, float.TryParse),
-                    Save = (node, s, value) => node.AddValue(s, (float)value)
+                    Parse = (string s, out object value) => TryParse<float>(s, out value, TryParseFloatInvariant),
+                    Save = (node, s, value) => node.AddValue(s, ((float)value).ToString("R", CultureInfo.InvariantCulture))
                 }
             },
             {
                 typeof(double),
                 new Serializer
                 {
-                    Parse = (string s, out object value) => TryParse<double>(s, out value, double.TryParse),
-                    Save = (node, s, value) => node.AddValue(s, (double)value)
+                    Parse = (string s, out object value) => TryParse<double>(s, out value, TryParseDoubleInvariant),
+                    Save = (node, s, value) => node.AddValue(s, ((double)value).ToString("R", CultureInfo.InvariantCulture))
                 }
             },
             {
@@ -153,6 +153,16 @@ namespace FerramAerospaceResearch
                 }
             }
         };
+
+        private static bool TryParseFloatInvariant(string str, out float value)
+        {
+            return float.TryParse(str, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static bool TryParseDoubleInvariant(string str, out double value)
+        {
+            return double.TryParse(str, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out value);
+        }
 
         public static bool TryParseColor(string str, out Color value)
         {

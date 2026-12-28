@@ -1,0 +1,126 @@
+---
+title: "FAR Redux Optimization Architecture Plan"
+type: plan
+description: "Code-verified performance audit, offline baseline benchmarks, and phased optimization roadmap for FAR Redux (KSP 1.12.5)."
+status: active
+---
+
+# FAR Redux — Optimization Architecture & Roadmap
+
+**Baseline:** `KSPModStewards/Ferram-Aerospace-Research` v0.17.0.0 "Maxwell" (`c27d4be7`, 65,420 lines C# across 236 files).  
+**Key finding:** Only **1 file** (`FerramAerospaceResearch.Base/Geometry/Exposure/Renderer.cs:37`) currently uses `[BurstCompile]`. All core voxelization, cross-section sweep, per-tick aero force, wing solver, trajectory prediction, and hydrodynamics loops run in classic Mono C#.
+
+---
+
+## 1. Recorded Offline Baseline Benchmarks
+
+Measured via `FAR_BENCHMARK=1 .\ksp-dev.cmd dotnet test forks\FARRedux\KspTests\FerramAerospaceResearch.UnitTests\FerramAerospaceResearch.UnitTests.csproj --configuration Release --filter "FullyQualifiedName~PerformanceBenchmarks" --logger "console;verbosity=detailed"` (.NET Framework 4.8 x64, Release, `AppDomain.MonitoringTotalAllocatedMemorySize`):
+
+| Benchmark | Time / op | Alloc / op | GC (0/1/2) | Primary Bottleneck Exposed |
+|---|---:|---:|---:|---|
+| `VoxelChunk_Alloc1000_512kVoxels` | **48.49 ms** | **24,173.6 KB** | 12 / 6 / 2 | 512k individual `PartSizePair8Bit` heap objects (~207 MB / 4.4M objects for default 250k vessel pool) |
+| `VoxelChunk_Clear1000_512kVoxels` | **1.92 ms** | 0.4 KB | 0 / 0 / 0 | 512k virtual `PartSizePair.Clear()` calls instead of flat `MemClear`/`Array.Clear` |
+| `VoxelChunk_WriteAndGetSize_512k` | **21.24 ms** | 0.8 KB | 0 / 0 / 0 | `lock (voxelPoints)` + virtual `SetPlaneLocation`/`GetSize` (excl. multi-thread contention & `Dictionary` rank lookup) |
+| `SectionShape_200Sections_24x24` | **2.19 ms** | 1.6 KB | 0 / 0 / 0 | Per-voxel `Dictionary` lookup + `columns.Sort()` 2×/section |
+| `VehicleAero_SmoothAndNearField_250` | **5.16 ms** | 0.8 KB | 0 / 0 / 0 | Pure-math cross-section smoothing & near-field pressure integral |
+| `WingDownwash_SupersonicGradient_10k` | **24.21 ms** | **25,544.3 KB** | **41 / 0 / 0** | `WingDownwash.cs:345` `new double[z.Length]` allocating ~2.6 KB/call in hot supersonic loop |
+| `Wing_PlanarCarryover_10k` | **7.28 ms** | 0.8 KB | 0 / 0 / 0 | 24-iter transcendental integral called **twice** per wing per tick (`CarryShare` + `SupersonicWingBody`) |
+| `AeroUtil_SkinFrictionAndShock_50k` | **12.38 ms** | 0.8 KB | 0 / 0 / 0 | Recomputed transition constants (`Pow`/`Log10`/`Sqrt`) + live `CurrentAdiabaticIndex` delegate overhead |
+| `TriangleBvh_Build_4096Tris` | **14.14 ms** | **487.2 KB** | 0 / 0 / 0 | `List<Vector3>` / `List<int>` temporary builders & managed `Vector3` math |
+| `TriangleBvh_AnyHit_20kRays` | **13.11 ms** | 0.8 KB | 0 / 0 / 0 | Scalar Mono BVH traversal (Burst SIMD target) |
+
+---
+
+## 2. Architecture Constraints & Non-Negotiable Invariants
+
+1. **Drop-in Mod Compatibility:** Preserve assembly names (`FerramAerospaceResearch`, `FerramAerospaceResearch.Base`, `ferramGraph`), `[KSPAssembly("FerramAerospaceResearch", 0, 17)]`, `GameData/FerramAerospaceResearch/`, and all `FARAPI` public signatures (`Trajectories`, `MechJeb2`, `kOS`, `AtmosphereAutopilot`, `B9_Aerospace_ProceduralWings`, MM `:NEEDS[FerramAerospaceResearch]`).
+2. **KSPBurst Assembly Boundary:** All `[BurstCompile]` jobs and `BurstCompiler.CompileFunctionPointer` kernels MUST live in **`FerramAerospaceResearch.Base`** (already references `000_KSPBurst`, `Unity.Burst`, `Unity.Collections`, `Unity.Jobs`, `Unity.Mathematics`, `AllowUnsafeBlocks=true`, zero `Assembly-CSharp` dependency). Unmanaged `NativeArray<T>` buffers must be persistently pooled and deterministically disposed on `OnDestroy`.
+3. **ModularFlightIntegrator (MFI) Ordering:** Keep all 6 MFI delegates registered; `ApplyWaterDrag()` runs after `PartBuoyancy.FixedUpdate`; keep `part.DragCubes.SetDrag(...)` active in atmosphere when `ExposedAreaUsesKSPHack` is true; keep `part.dragScalar`/`bodyLiftScalar` consumed & zeroed in `FARAeroPartModule.ApplyForces`; preserve `ModuleAeroSurface` and BDA `MissileLauncher` delegation.
+4. **`SimThreadContext` Slot Isolation:** Instance fields on `FARWingAerodynamicModel` (`Cl`, `Cd`, `AerodynamicCenter`, `FinalLiftSlope`, etc.) may ONLY be written on `Slot == 0`. Off-thread predictions (`SnapshotStamp != 0`) and editor sweeps (`InSweep`) must never access Unity `Transform`/`Rigidbody`/`Time`/`Planetarium`. Preserve `BumpSnapshotVersion()` / `BumpGeometryVersion()` pairs and sequential `_wingAerodynamicModel` evaluation order.
+5. **TweakScale Rescaled Harmony Transpiler (`FARWingAerodynamicModel.cs:348-365`):** Do NOT rename `OnRescale(float)` or alter its `MassScale` lookup IL.
+6. **External Mod Modifiers & Atmosphere Delegates:** Honor `FARAeroPartModule.AeroForceModifier` and custom `FARAtmosphere.IsCustom` delegates; fast-path stock atmosphere when `!FARAtmosphere.IsCustom`.
+
+---
+
+## 3. Phased Optimization Roadmap
+
+### Phase 1 — High-Impact Pure-C# Quick Wins, Early-Outs & Zero-GC Hot Paths (Low Risk)
+
+Targets immediate FPS stability, vacuum/orbit overhead elimination, and steady-state GC removal with zero behavioral change.
+
+1. **Zero-GC Hot-Path Fixes:**
+   - `LEGACYferram4/WingDownwash.cs:345` (`Table.At`): replace `new double[z.Length]` with `stackalloc double[z.Length]` (`z.Length <= 8`). **Expected:** `25.5 MB → 0 KB`, eliminates 41 Gen0 GCs per 10k calls.
+   - `FARAeroComponents/PartHydrodynamics.cs:1872` (`SeaReaches`): unroll 2 corner checks (removes `new[] { a + e1, a + e2 }`).
+   - `FARAeroComponents/StockRotors.cs:226` & `Propwash.cs:48-55`: cache compiled getter delegates per `Type` (eliminates per-tick reflection & float/double boxing) and cache propeller list per vessel rebuild (O(1) early-out on 0-propeller vessels).
+   - `FARVesselAero.cs:424, 524-615` (`SimulateAeroPropertiesAt` / `SimulateWings` / `WingSolve`): pool reusable per-slot `FARCenterQuery`, `PredictionCall`, and `WingSolve` scratch buffers; precompute static wing dependency graph (`sources[][]`) on voxel swap / snapshot capture instead of allocating `Dictionary` + 2× `List` + `N_wings` `ToArray()` per `Trajectories` step.
+
+2. **Vacuum, Packed, Landed, and Dry-Air Early-Outs:**
+   - `ModularFlightIntegratorRegisterer.cs:110-149` (`UpdateAerodynamics`): early-out when `part.atmDensity <= 0 && part.submergedPortion <= 0` (zero drag/lift/q once on vacuum entry).
+   - `FARVesselAero.cs:293-365`: add `vessel.packed` early-out; guard `WaterTearsOff` (`L345-358`) to skip dry parts (`part.submergedPortion <= 0 && m.WaterDragSmoothed <= 0`).
+   - `FARControllableSurface.cs:760-801`: skip deflection/animation when `vessel.packed`; only call `CheckFieldVisibility()` when mode flags change or PAW is open.
+   - `FARAeroPartModule.cs:594-620` (`Update`): remove per-part render-frame overhead when AeroViz is off (drive tint updates from `FlightGUI` only when active/clearing).
+   - `FARWingAerodynamicModel.cs:1783-1796` (`Update`): skip/disable render-frame polling in flight unless `updateMassNextFrame` is flagged.
+   - `RealChuteFAR.cs:1051-1143`: skip stowed/unstaged chute physics work in vacuum or when packed.
+   - `PhysicsCalcs.cs:252-360` & `FlightGUI.cs:251-263`: cache engine/intake lists per vessel rebuild, skip inactive-vessel `GetConnectedResourceTotals` scans when unneeded, and fix static `frameCountForSaving` per-instance bug.
+
+3. **Redundant Math & Interop Elimination:**
+   - `FARAeroUtil.cs:118-138` & `FARAtmosphere.cs:258`: fast-path `!FARAtmosphere.IsCustom` (skip `DelegateDispatcher.Invoke` `try/catch`); cache `CurrentAdiabaticIndex` once per vessel/wing tick and pass `gamma` explicitly into supersonic shock/PM helpers.
+   - `FARWingAerodynamicModel.cs:2748, 2792-2800`: cache `PlanarCarryover` / `WingBodyLift` per wing (or per `WingGroup`) per tick so it runs once instead of twice (~96 transcendentals saved/wing/tick).
+   - `FARAeroUtil.cs:737-749` & `WingAerodynamicCenter.cs:124, 149`: precompute static transition Reynolds constants and `tc^(1/3)` / `tc^(2/3)`; add non-generic `FARMathUtil.Clamp(double/float)` overloads and fast `NearlyEqual(0)`.
+   - `FARAeroSection.cs:714-1017`: hoist section-invariant work (`SupersonicBodyLoadAt`, `PowerOffBaseDrag`, `SupersonicBaseDrag`/`BasePlumes.Running`, `fade`) outside `foreach (PartData)` and pass `PartData` by `in`/ref.
+   - `FARWingInteraction.cs:900-985, 1098, 1345`: early-out `CalculateEffectsOfUpstreamWing` when `EffectiveUpstreamInfluence == 0`; reuse cached per-tick wing velocity/AoA instead of re-calling `GetVelocity()` + wind + `Asin` per neighbor.
+   - `ModularFlightIntegratorRegisterer.cs` + `FARAeroPartModule.cs`: cache `FARAeroPartModule` lookup per MFI part; reuse MFI velocity/wind and drop duplicate `.normalized` + `worldToLocalMatrix` interop in `ProjectedAreaWorld`.
+   - `VesselIntakeRamDrag.cs:197-244`: skip `srf_velocity.normalized` when 0 intakes and skip `ApplyIntakeDrag` when `currentRamDrag == 0`.
+
+---
+
+### Phase 2 — Voxel Storage, Geometry & Rasterization Overhaul + `KSPBurst` (Biggest Stutter & Memory Win)
+
+Eliminates the 4.4M-object Boehm GC tax and multi-thread lock contention during voxelization.
+
+1. **Flat Value-Type / Unmanaged Voxel Storage (`VoxelChunk.cs` + `FerramAerospaceResearch.Base`):**
+   - Replace `PartSizePair[]` (512 heap `PartSizePair8Bit` objects per chunk with `Part` & `Part wing` GC references) with flat value/unmanaged arrays indexed by compact `ushort partIndex` (mapped via a single `Part[] partTable` per `VehicleVoxel`):
+     - Per voxel: `ushort partIdx`, `ushort wingIdx`, `byte ownerLoc`, `byte wingLoc`, 6 bytes plane locs (or 4-bit packed for low-res) = **12 bytes/voxel** vs ~48 bytes + 16-byte Mono header + 2 GC references.
+     - Replaces `Dictionary<Part, VoxelOwnerRank>` lookups on every voxel write with O(1) `partRanks[partIdx]` array indexing.
+     - Replaces 512k virtual `Clear()` calls with `Array.Clear` / `UnsafeUtility.MemClear`.
+     - **Expected:** 75%+ RAM reduction (~207 MB → ~50 MB or lazy-allocated), **4.4M managed heap objects → ~10 flat arrays**, zero per-voxel Boehm GC tracing.
+
+2. **Eliminate Global Lock Contention & `SolidifyLoop` LINQ (`VehicleVoxel.cs`):**
+   - Remove per-voxel `lock (voxelChunks)` on existing chunks (`VehicleVoxel.cs:1711-1752`) and replace per-chunk locking with lock-free/per-thread or Burst-scheduled chunk rasterization.
+   - Replace `SolidifyLoop`'s `SweepPlanePoint` heap class + `HashSet<SweepPlanePoint>` + `neighboringSweepPlanePts.Any(...)` LINQ (`VehicleVoxel.cs:2639`) with flat `struct` sweep grid + `int[]` queue + bitmask active set.
+   - Replace `p1TestPt.magnitude <= RC` / `DistanceFromSide` `Sqrt` calls with `sqrMagnitude <= 0.25f` early rejects before taking `Sqrt`.
+
+3. **Burst-Compiled Voxel Rasterizer & Cross-Section Sweep (`FerramAerospaceResearch.Base`):**
+   - Move `GeometryMesh.TransformBasis` (currently running synchronously on main thread in `GeometryPartModule.cs:695`, with `rootOrg.inverse` recomputed per mesh!), `VoxelShellTrianglePerpX/Y/Z`, `SolidifyVoxel`, and `CrossSectionData` into `[BurstCompile]` jobs / function pointers operating on `NativeArray` vertex/index/voxel buffers.
+   - Pool `VoxelCrossSection.partSideAreaValues` dictionaries instead of allocating 100–300 fresh dictionaries in `EmptyCrossSectionArray` (`VehicleVoxel.cs:116-126`).
+   - Add animation-change debouncing and opt-in incremental/dirty-part bounds filtering in `GeometryPartModule` to curb redundant full-vessel revoxelizations from animated mod parts.
+
+---
+
+### Phase 3 — `KSPBurst` Batch Kernel for Per-Tick Body Aero & Predictions
+
+1. **Flattened Vessel Aero Buffer (`FerramAerospaceResearch.Base` + `FARVesselAero.cs`):**
+   - On voxel swap (`GetNewAeroData`), bake all `FARAeroSection` + `PartData` structs and `FARFloatCurve` keyframes into contiguous persistent `NativeArray` buffers per vessel.
+   - Each physics tick (and each `SimulateAeroPropertiesAt` / `SimulateSnapshot` / `PerformanceEnvelopeCalculator` call): upload `(localVel, localAngVel)` per part, execute a single `[BurstCompile]` kernel (`Unity.Mathematics` SIMD + `math.rsqrt`) computing all section forces & torques in one cache-coherent pass, then apply accumulated `(force, torque)` per part.
+   - Parts with managed `AeroForceModifier != null` gracefully bypass/post-process on managed path.
+
+2. **Burst Math Kernel for Supersonic Wing Coefficients (Optional Tier 2):**
+   - Expose pure-math `BurstCompiler.CompileFunctionPointer` kernels in `FerramAerospaceResearch.Base` for supersonic shock/PM/carryover/downwash math while preserving sequential `_wingAerodynamicModel` ordering and `FARControllableSurface` overrides.
+
+---
+
+### Phase 4 — Hydrodynamics Acceleration (`PartHydrodynamics.cs` + `TriangleBvh.cs`)
+
+1. **Pure-C# Fixes:**
+   - Cache `PartHydrodynamics.Intake` per part (`L580-611`), precompute `SeaReaches` 8-ray `cos`/`sin` table, skip dry parts in `VesselLoads` (`L4585-4694`) where rigidbody queries aren't needed, and replace `ContactsWith`'s O(T_a × T_b) brute-force `Inside`/`FacesAgainst` (`L2540-2585`) with existing `TriangleBvh`.
+2. **`KSPBurst` Geometry & BVH Kernels:**
+   - Port `TriangleBvh` traversal (`AnyHit`/`NearestHit`), `Gather` mesh transform + water-plane clipping + hydrostatic integration, and `SolveHull` strip clipping + `math.tanh` fan pass into `FerramAerospaceResearch.Base` `[BurstCompile]` jobs.
+
+---
+
+## 4. Verification & Profiling Protocol (Every Phase)
+
+1. **Build & PE Verify:** `.\ksp-dev.cmd build FARRedux -Configuration Release` — 0 warnings, 0 errors, `Mono.Cecil` `[VERIFIED]` on all 3 DLLs.
+2. **Unit & Regression Gate:** `.\ksp-dev.cmd dotnet test forks\FARRedux\KspTests\FerramAerospaceResearch.UnitTests\FerramAerospaceResearch.UnitTests.csproj --configuration Release` — **100% pass (0 failed)**; add numerical bit-equivalence unit tests comparing Burst/optimized kernels against original formulas.
+3. **Benchmark Delta:** Re-run with `FAR_BENCHMARK=1` and record before/after time + allocation deltas in this document.
+4. **Live KSP Profiling (Only on Explicit User Approval):** Add an opt-in lightweight `FARReduxProfiler` counter (disabled by default, zero overhead when off) for in-game `FixedUpdate` / voxelization timing verification once deployed and tested in KSP 1.12.5.

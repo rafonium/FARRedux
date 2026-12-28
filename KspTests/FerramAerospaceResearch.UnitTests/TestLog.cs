@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -37,6 +39,13 @@ namespace FerramAerospaceResearch.UnitTests
         [ModuleInitializer]
         internal static void Install()
         {
+            // Match KSP's runtime environment: Unity/KSP parses ConfigNode floats, vectors, and colors under
+            // InvariantCulture, whereas standalone vstest inherits the host OS locale (e.g. comma decimals).
+            CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+            CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.InvariantCulture;
+            Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
+            Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
+
             try
             {
                 Debug.unityLogger.logHandler = Instance;

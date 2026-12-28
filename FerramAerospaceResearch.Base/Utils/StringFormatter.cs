@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using FerramAerospaceResearch.Interfaces;
 
@@ -105,7 +106,9 @@ namespace FerramAerospaceResearch
                 if (field.Type == FieldType.Text)
                     sb.Append(field.Str);
                 else if (replacements.TryGetValue(field.Str, out object o))
-                    sb.Append(o.ToString());
+                    sb.Append(o is IFormattable formattable
+                                  ? formattable.ToString(null, CultureInfo.InvariantCulture)
+                                  : o?.ToString());
                 else
                 {
                     sb.Append(LeftBrace);
