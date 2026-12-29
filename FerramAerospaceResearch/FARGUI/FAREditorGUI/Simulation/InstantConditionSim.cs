@@ -161,6 +161,12 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
             set => _aeroConditionSlots[SimThreadContext.Slot] = value;
         }
 
+        /// <summary>
+        /// Optional main-thread CoM override (used by external Editor stability analyzers such as
+        /// VectorAeroLab to test Dry/Reentry CoM without altering fuel tanks). Cleared in finally.
+        /// </summary>
+        internal Vector3d? CoMOverride { get; set; }
+
         public bool Ready
         {
             get { return _currentAeroSections != null && _currentAeroModules != null && _wingAerodynamicModel != null; }
@@ -233,7 +239,11 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
                 up = -Vector3.forward;
             }
 
-            if (sweep)
+            if (CoMOverride.HasValue)
+            {
+                CoM = CoMOverride.Value;
+            }
+            else if (sweep)
             {
                 CoM = _simCoM;
             }

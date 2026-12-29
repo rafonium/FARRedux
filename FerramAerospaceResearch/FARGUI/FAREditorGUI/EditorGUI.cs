@@ -144,6 +144,116 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
         /// <summary>A voxelization running (its result not yet in the aero data).</summary>
         internal bool Voxelizing => _vehicleAero.Voxelizing;
 
+        internal bool IsEditorAeroReady =>
+            _instantSim != null && _instantSim.Ready && _vehicleAero != null && !_vehicleAero.Voxelizing;
+
+        private readonly InstantConditionSimInput _apiEvalInput = new InstantConditionSimInput();
+
+        /// <summary>
+        /// Evaluates voxelized FAR editor aerodynamics at an arbitrary (body, altitude, Mach, AoA, sideslip,
+        /// control input) point with optional custom CoM override (e.g. Dry / Reentry CoM testing).
+        /// </summary>
+        internal bool TryEvaluateEditorAero(
+            CelestialBody body,
+            double altitude,
+            double mach,
+            double alphaDeg,
+            double betaDeg,
+            double pitchInput,
+            double yawInput,
+            double rollInput,
+            Vector3 comOverride,
+            bool useComOverride,
+            out Vector3 forceKN,
+            out Vector3 torqueKNm,
+            out double cl,
+            out double cd,
+            out double cm,
+            out double cn,
+            out double cRoll,
+            out double refArea,
+            out double refMac,
+            out double refSpan)
+        {
+            forceKN = Vector3.zero;
+            torqueKNm = Vector3.zero;
+            cl = cd = cm = cn = cRoll = refArea = refMac = refSpan = 0.0;
+
+            if (!IsEditorAeroReady || body == null || !body.atmosphere)
+                return false;
+
+            GasProperties gas = EditorAtmosphere.GetGasProperties(body, altitude);
+            double speed = mach * gas.SpeedOfSound;
+            double qPa = 0.5 * gas.Density * speed * speed;
+
+            SimAeroCondition? prevCond = _instantSim.AeroCondition;
+            Vector3d? prevCoM = _instantSim.CoMOverride;
+            try
+            {
+                _instantSim.AeroCondition = SimAeroCondition.ForFlightPoint(body, altitude, mach, _instantSim._bodyLength);
+                _instantSim.CoMOverride = useComOverride ? (Vector3d?)new Vector3d(comOverride.x, comOverride.y, comOverride.z) : null;
+
+                _apiEvalInput.alpha = alphaDeg;
+                _apiEvalInput.beta = betaDeg;
+                _apiEvalInput.phi = 0.0;
+                _apiEvalInput.alphaDot = 0.0;
+                _apiEvalInput.betaDot = 0.0;
+                _apiEvalInput.phiDot = 0.0;
+                _apiEvalInput.machNumber = mach;
+                _apiEvalInput.pitchValue = pitchInput;
+                _apiEvalInput.yawValue = yawInput;
+                _apiEvalInput.rollValue = rollInput;
+                _apiEvalInput.flaps = 0;
+                _apiEvalInput.spoilers = false;
+
+                _instantSim.GetClCdCmSteady(_apiEvalInput, out InstantConditionSimOutput outData, clear: true, reset_stall: false);
+
+                cl = outData.Cl;
+                cd = outData.Cd;
+                cm = outData.Cm;
+                cn = outData.Cn;
+                cRoll = outData.C_roll;
+                refArea = outData.Area;
+                refMac = outData.MAC;
+                refSpan = outData.Span;
+
+                double qAreaKN = qPa * outData.Area * 0.001;
+                double sinA = Math.Sin(alphaDeg * Math.PI / 180.0);
+                double cosA = Math.Cos(alphaDeg * Math.PI / 180.0);
+                double sinB = Math.Sin(betaDeg * Math.PI / 180.0);
+                double cosB = Math.Cos(betaDeg * Math.PI / 180.0);
+
+                Vector3d fwd = EditorDriver.editorFacility == EditorFacility.VAB ? Vector3d.up : Vector3d.forward;
+                Vector3d up = EditorDriver.editorFacility == EditorFacility.VAB ? -Vector3d.forward : Vector3d.up;
+                Vector3d right = Vector3d.right;
+
+                Vector3d vel = (fwd * (cosA * cosB) + right * sinB - up * (sinA * cosB)).normalized;
+                Vector3d liftDown = (-fwd * sinA - up * cosA).normalized;
+                Vector3d sideways = Vector3d.Cross(vel, liftDown).normalized;
+
+                Vector3d fWorld = (-liftDown * (outData.Cl * qAreaKN))
+                                + (-vel * (outData.Cd * qAreaKN))
+                                + (sideways * (outData.Cy * qAreaKN));
+                forceKN = new Vector3((float)fWorld.x, (float)fWorld.y, (float)fWorld.z);
+
+                torqueKNm = new Vector3(
+                    (float)(outData.Cm * qAreaKN * outData.MAC),
+                    (float)(outData.Cn * qAreaKN * outData.Span),
+                    (float)(outData.C_roll * qAreaKN * outData.Span));
+
+                return !double.IsNaN(cl) && !double.IsNaN(cm);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                _instantSim.AeroCondition = prevCond;
+                _instantSim.CoMOverride = prevCoM;
+            }
+        }
+
         private int _voxelizingNumber;
 
         /// <summary>

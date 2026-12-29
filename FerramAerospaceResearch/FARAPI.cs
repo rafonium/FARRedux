@@ -46,6 +46,7 @@ using System;
 using ferram4;
 using FerramAerospaceResearch.FARAeroComponents;
 using FerramAerospaceResearch.Threading;
+using FerramAerospaceResearch.FARGUI.FAREditorGUI;
 using FerramAerospaceResearch.FARGUI.FARFlightGUI;
 using KSPCommunityFixes;
 using UnityEngine;
@@ -188,6 +189,64 @@ namespace FerramAerospaceResearch
                 return 0;
             FARVesselAero vesselAero = vessel.GetComponent<FARVesselAero>();
             return vesselAero == null ? 0 : vesselAero.SnapshotVersion;
+        }
+
+        /// <summary>
+        ///     Returns true when FAR's VAB/SPH voxelized editor aerodynamic model is ready for evaluation.
+        /// </summary>
+        public static bool IsEditorAeroReady()
+        {
+            return EditorGUI.Instance != null && EditorGUI.Instance.IsEditorAeroReady;
+        }
+
+        /// <summary>
+        ///     Monotonic counter incremented each time FAR completes a VAB/SPH craft voxelization.
+        /// </summary>
+        public static int EditorVoxelVersion()
+        {
+            return EditorGUI.Instance != null ? EditorGUI.Instance.VoxelizationCompleted : 0;
+        }
+
+        /// <summary>
+        ///     Evaluates FAR's VAB/SPH voxelized aerodynamic forces (kN, editor world space) and stability
+        ///     moments (kN*m: x=pitch +nose-up, y=yaw +weathercock, z=roll -dihedral) at an arbitrary
+        ///     planet, altitude, Mach, AoA, sideslip, and control input with optional custom CoM override.
+        /// </summary>
+        public static bool TryEvaluateEditorAero(
+            CelestialBody body,
+            double altitude,
+            double mach,
+            double alphaDeg,
+            double betaDeg,
+            double pitchInput,
+            double yawInput,
+            double rollInput,
+            Vector3 comOverride,
+            bool useComOverride,
+            out Vector3 forceKN,
+            out Vector3 torqueKNm,
+            out double cl,
+            out double cd,
+            out double cm,
+            out double cn,
+            out double cRoll,
+            out double refArea,
+            out double refMac,
+            out double refSpan)
+        {
+            if (EditorGUI.Instance == null)
+            {
+                forceKN = Vector3.zero;
+                torqueKNm = Vector3.zero;
+                cl = cd = cm = cn = cRoll = refArea = refMac = refSpan = 0.0;
+                return false;
+            }
+
+            return EditorGUI.Instance.TryEvaluateEditorAero(
+                body, altitude, mach, alphaDeg, betaDeg, pitchInput, yawInput, rollInput,
+                comOverride, useComOverride,
+                out forceKN, out torqueKNm, out cl, out cd, out cm, out cn, out cRoll,
+                out refArea, out refMac, out refSpan);
         }
 
         public static double ActiveVesselIAS()
